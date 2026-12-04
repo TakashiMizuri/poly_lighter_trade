@@ -3,7 +3,7 @@
 Краткая навигация для ИИ и людей. Детали стратегии — в `docs/`, деплой — в `INSTRUCTIONS.md`.  
 **Обновляй эту карту**, когда меняется структура, ответственность пакетов или критичные потоки.
 
-Последняя актуализация: 2026-12-04 (прогрев резолвит Lighter до `:00`; проверка площадки — 400 мс и один повтор, пока до IOC остаётся запас; короткий дедлайн берёт последний удачный IP).
+Последняя актуализация: 2026-12-04 (после гейта сразу IOC, без GET счёта на `:00`; DNS/dial до записи заявки — skip venue; прогрев помнит IP Lighter).
 
 ---
 
@@ -70,8 +70,7 @@ main.go
   → engine.Run loop:
        wait/prewarm → arm(slug, WS book, nonce, Lighter DNS, ready eq/px)
        → decide @ window open (gate)
-       → venue check: 400ms account read, one retry while the IOC reserve remains; a short dial uses the last good IP
-       → MarketIOC entry (deadline EntryMaxLag)
+       → MarketIOC entry (deadline EntryMaxLag); no account GET before the order. DNS/dial before the write is a venue skip. A short REST dial uses the last good IP
        → if submit ack lost (timeout/reset): reconcile, do not assume reject
        → confirm fill + stop-loss; lost stop ack reconciles on its own budget and stays unknown until REST says the order is absent
        → hold → exit starts 1500ms before the boundary / detect remote close / flatten
