@@ -17,6 +17,16 @@ func (e *Engine) arm(ctx context.Context, ts int64) error {
 	if e.PM == nil {
 		return fmt.Errorf("polymarket client is nil")
 	}
+	if e.HTTP != nil && !e.Cfg.DryRun {
+		raw := e.HTTP.BaseURL
+		go func() {
+			wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := lighter.WarmResolve(wctx, raw); err != nil {
+				e.Log.Warn("lighter dns warm", "err", err)
+			}
+		}()
+	}
 	e.mu.Lock()
 	holding := e.pos != nil
 	e.mu.Unlock()
@@ -432,24 +442,53 @@ func (e *Engine) recordFillLag(windowTS, clientIdx int64) {
 }
 
 // venuePreflight checks that Lighter answers before we submit an entry.
-// Failures here skip the window without sending (reason venue).
+// The first read is 400ms. One retry uses the time still left before the
+// entry deadline after reserving the IOC. A second failure skips the window
+// without sending (reason venue).
 func (e *Engine) venuePreflight(ctx context.Context, entryDeadline time.Time) error {
 	if e.Cfg.DryRun || e.HTTP == nil {
 		return nil
 	}
-	budget := 400 * time.Millisecond
-	if remain := time.Until(entryDeadline); remain > 0 && remain < budget {
-		budget = remain
+	var last error
+	for try := 0; try < 2; try++ {
+		budget := 400 * time.Millisecond
+		if try == 1 {
+			budget = time.Until(entryDeadline) - readySendReserve
+			if budget > 1200*time.Millisecond {
+				budget = 1200 * time.Millisecond
+			}
+			if budget < 200*time.Millisecond {
+				return last
+			}
+		}
+		remain := time.Until(entryDeadline)
+		if remain <= 0 {
+			if last != nil {
+				return last
+			}
+			return fmt.Errorf("lighter preflight: no time left before entry deadline")
+		}
+		if remain < budget {
+			budget = remain
+		}
+		if budget <= 0 {
+			if last != nil {
+				return last
+			}
+			return fmt.Errorf("lighter preflight: no time left before entry deadline")
+		}
+		if try == 1 {
+			e.Log.Warn("lighter preflight failed; retrying", "err", last, "budget_ms", budget.Milliseconds())
+		}
+		pctx, cancel := context.WithTimeout(ctx, budget)
+		_, err := e.HTTP.AccountUrgent(pctx, e.Cfg.AccountIndex)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		last = fmt.Errorf("lighter unreachable: %w", err)
 	}
-	if budget <= 0 {
-		return fmt.Errorf("lighter preflight: no time left before entry deadline")
-	}
-	pctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	if _, err := e.HTTP.AccountUrgent(pctx, e.Cfg.AccountIndex); err != nil {
-		return fmt.Errorf("lighter unreachable: %w", err)
-	}
-	return nil
+	return last
 }
 
 func (e *Engine) finishSkip(ctx context.Context, w store.Window, reason, msg string) error {

@@ -3,7 +3,7 @@
 Краткая навигация для ИИ и людей. Детали стратегии — в `docs/`, деплой — в `INSTRUCTIONS.md`.  
 **Обновляй эту карту**, когда меняется структура, ответственность пакетов или критичные потоки.
 
-Последняя актуализация: 2026-12-04 (стоп с потерянным ack не снимается, пока REST не сказал, что его нет; окно не пишется закрытым, если на границе не было времени и на cancel, и на reduce).
+Последняя актуализация: 2026-12-04 (прогрев резолвит Lighter до `:00`; проверка площадки — 400 мс и один повтор, пока до IOC остаётся запас; короткий дедлайн берёт последний удачный IP).
 
 ---
 
@@ -68,8 +68,9 @@ main.go
   → store / lighter HTTP+Signer / polymarket / binance / notify
   → engine.Bootstrap (flat check, leverage, cancel_all)
   → engine.Run loop:
-       wait/prewarm → arm(slug, WS book, nonce, ready eq/px)
+       wait/prewarm → arm(slug, WS book, nonce, Lighter DNS, ready eq/px)
        → decide @ window open (gate)
+       → venue check: 400ms account read, one retry while the IOC reserve remains; a short dial uses the last good IP
        → MarketIOC entry (deadline EntryMaxLag)
        → if submit ack lost (timeout/reset): reconcile, do not assume reject
        → confirm fill + stop-loss; lost stop ack reconciles on its own budget and stays unknown until REST says the order is absent

@@ -4,9 +4,16 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
+
+// shortDialBudget is the remaining context below which a dial uses the last
+// good IP immediately. A 400ms entry check cannot wait out a hung system
+// resolver and still reach the public-DNS and cache fallbacks.
+const shortDialBudget = 500 * time.Millisecond
 
 // goDNS is used when the VPS resolver does not answer. 1.1.1.1 first, 8.8.8.8 if that dial fails.
 var goDNS = &net.Resolver{
@@ -45,6 +52,48 @@ func cachedIP(host string) (string, bool) {
 	return ip, ok && ip != ""
 }
 
+func forgetIP(host, ip string) {
+	ipCache.mu.Lock()
+	defer ipCache.mu.Unlock()
+	if ipCache.ip[host] == ip {
+		delete(ipCache.ip, host)
+	}
+}
+
+func hostFromURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// WarmResolve fills the last-good IP cache. Call it during prewarm, outside
+// the entry budget: a cold system resolver can take longer than that budget.
+func WarmResolve(ctx context.Context, rawURL string) error {
+	host := hostFromURL(rawURL)
+	if host == "" || net.ParseIP(host) != nil {
+		return nil
+	}
+	_, err := resolveHost(ctx, host)
+	return err
+}
+
+func shortBudget(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return time.Until(deadline) < shortDialBudget
+}
+
 func resolveHost(ctx context.Context, host string) (string, error) {
 	sctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	ips, err := net.DefaultResolver.LookupHost(sctx, host)
@@ -68,20 +117,35 @@ func resolveHost(ctx context.Context, host string) (string, error) {
 }
 
 // DialContext resolves host with a short system lookup, then public DNS, then the last good IP.
-// The final TCP connect uses an 800ms dial timeout. IP literals are dialed as-is.
+// A short deadline with a cached IP dials that IP first, so a hung resolver cannot consume the
+// whole entry check. A refused cached address is dropped and resolved again while time remains.
+// The TCP connect uses an 800ms dial timeout. IP literals are dialed as-is.
 func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	target := addr
-	if net.ParseIP(host) == nil {
-		ip, rerr := resolveHost(ctx, host)
-		if rerr != nil {
-			return nil, rerr
-		}
-		target = net.JoinHostPort(ip, port)
+	if net.ParseIP(host) != nil {
+		return dialAddr(ctx, network, addr)
 	}
+	if ip, ok := cachedIP(host); ok && shortBudget(ctx) {
+		conn, derr := dialAddr(ctx, network, net.JoinHostPort(ip, port))
+		if derr == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, derr
+		}
+		forgetIP(host, ip)
+	}
+	ip, rerr := resolveHost(ctx, host)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return dialAddr(ctx, network, net.JoinHostPort(ip, port))
+}
+
+func dialAddr(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 800 * time.Millisecond, KeepAlive: 30 * time.Second}
-	return d.DialContext(ctx, network, target)
+	return d.DialContext(ctx, network, addr)
 }
