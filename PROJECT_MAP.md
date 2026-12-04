@@ -3,7 +3,7 @@
 Краткая навигация для ИИ и людей. Детали стратегии — в `docs/`, деплой — в `INSTRUCTIONS.md`.  
 **Обновляй эту карту**, когда меняется структура, ответственность пакетов или критичные потоки.
 
-Последняя актуализация: 2026-11-24 (stream: ошибка записи кадра — ambiguous; филл финален по статусу или полному объёму; трейды дедупятся).
+Последняя актуализация: 2026-12-04 (стоп с потерянным ack не снимается, пока REST не сказал, что его нет; окно не пишется закрытым, если на границе не было времени и на cancel, и на reduce).
 
 ---
 
@@ -72,17 +72,17 @@ main.go
        → decide @ window open (gate)
        → MarketIOC entry (deadline EntryMaxLag)
        → if submit ack lost (timeout/reset): reconcile, do not assume reject
-       → confirm fill + optional stop-loss
+       → confirm fill + stop-loss; lost stop ack reconciles on its own budget and stays unknown until REST says the order is absent
        → hold → exit starts 1500ms before the boundary / detect remote close / flatten
        → settle: one reduce; on the boundary, no pre-close tape and cancel+IOC deadline leaves T+2 for decide; the exit order row is written on its own short context; exit px/PnL only from the tape (refine async)
        → decide refreshes a stale equity/price snapshot once inside the entry budget; the dashboard lag is the local sendTx ack, and a sub-second exchange created_at is stored beside it
        → Lighter stream (wss …/stream) sends jsonapi/sendtx and pushes fills + last; REST is the fallback when the socket is down. A write error after the attempt is ambiguous and is not retried with a new nonce. A stream fill is final when the order is terminal or size has reached the request; trades are deduped by trade id. Ping every 60s, reconnect on drop
-       → a boundary close does not cancel the stop unless the IOC still fits; an unbooked exit is repaired on a timer onto the original window
+       → a boundary close does not cancel the stop unless the IOC still fits; if both do not fit, the position stays and the window is not booked closed. An unpriced exit is repaired on a timer from the exit order, or from the stop client id when no exit row exists
        → shadow binance (shadow columns only)
   ↔ api.Server (dashboard, kill/resume, status)
 ```
 
-**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); выход на границе не считается fill, пока лента не подтвердила цену; один in-flight reduce, пока счёт не flat; flatten/prewarm; stop_missing; entry_unconfirmed; общий VPS clock с Donchian.
+**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); потерянный ack стопа — unknown, не `stop_missing`, и `cancel_all` только после подтверждённого flat; выход на границе не считается fill, пока лента не подтвердила цену; один in-flight reduce, пока счёт не flat; flatten/prewarm; entry_unconfirmed; общий VPS clock с Donchian.
 
 ---
 

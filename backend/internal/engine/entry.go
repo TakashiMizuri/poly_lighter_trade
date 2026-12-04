@@ -323,28 +323,35 @@ func (e *Engine) decide(ctx context.Context, ts int64) error {
 		scancel()
 		e.traceDur("stop", tStop)
 		stopHash = hashOf(stopResult)
+		stopStatus := "sent"
 		if stopErr != nil && lighter.IsAmbiguousSubmit(stopErr) {
 			e.Log.Warn("stop send ambiguous; reconciling", "err", stopErr, "client_idx", stopIdx)
-			if e.reconcileStopPlaced(ctx, stopIdx) {
+			switch e.reconcileStopPlaced(ctx, stopIdx) {
+			case stopPlaced:
 				stopErr = nil
 				if stopHash == "" {
 					stopHash = fmt.Sprintf("reconciled:%d", stopIdx)
 				}
+			case stopUnknown:
+				// The ack was lost and REST never showed the order as absent.
+				// Cancelling or flattening here can strip a stop that is already live.
+				// Hold the position: the exchange stop protects if it landed, the
+				// local watchdog protects if it did not.
+				e.Log.Warn("stop ack lost; holding position without cancel", "client_idx", stopIdx, "err", stopErr)
+				e.alert(ctx, "warn", "stop_unconfirmed", fmt.Sprintf("ack стопа %d потерян, REST не подтвердил отсутствие; позицию не закрываю и стоп не снимаю", stopIdx))
+				stopErr = nil
+				stopStatus = "unconfirmed"
+				if stopHash == "" {
+					stopHash = fmt.Sprintf("unconfirmed:%d", stopIdx)
+				}
 			}
 		}
-		status := errString(stopErr, "sent")
-		_ = e.Store.InsertOrder(ctx, ts, "stop_loss", status, stopIdx, stopHash, usedQty, stopPx, map[string]any{"trigger_price": stopPx, "reduce_only": true})
 		if stopErr != nil {
-			e.alert(ctx, "error", "stop_missing", fmt.Sprintf("не удалось поставить стоп %.2f после fill %.2f: %v; закрываю позицию", stopPx, fillPx, stopErr))
-			closeErr := e.ensureFlat(ctx, "stop_missing")
-			if cancelErr := e.Signer.CancelAll(ctx); cancelErr != nil {
-				e.Log.Warn("cancel orders after stop failure", "err", cancelErr)
-			}
-			e.halt(ctx, "stop_missing")
-			if closeErr != nil {
-				return fmt.Errorf("place stop: %w; emergency flatten: %v", stopErr, closeErr)
-			}
-			return e.finishSkip(ctx, w, "stop_missing", stopErr.Error())
+			stopStatus = errString(stopErr, "sent")
+		}
+		_ = e.Store.InsertOrder(ctx, ts, "stop_loss", stopStatus, stopIdx, stopHash, usedQty, stopPx, map[string]any{"trigger_price": stopPx, "reduce_only": true})
+		if stopErr != nil {
+			return e.abortMissingStop(ctx, w, side, fillPx, fillTS, usedQty, fee, eq, stopPx, stopIdx, stopErr)
 		}
 	}
 	// Exchange created_at is telemetry. It is read after this function returns,
@@ -491,25 +498,107 @@ func (e *Engine) confirmLiveFill(ctx context.Context, meta lighter.MarketMeta, c
 	return res.Px, res.Qty, res.Fee, res.Unix, res.Oversize
 }
 
-func (e *Engine) reconcileStopPlaced(ctx context.Context, stopIdx int64) bool {
+type stopLook int
+
+const (
+	stopUnknown stopLook = iota
+	stopPlaced
+	stopAbsent
+)
+
+// stopReconcileBudget is independent of the 1.5s send context. A slow accountOrders
+// during that window is how a live stop was treated as missing on 2026-11-28.
+const (
+	stopReconcileBudget  = 6 * time.Second
+	stopReconcileAttempt = 2 * time.Second
+)
+
+// reconcileStopPlaced reads the stop by client id on its own clock.
+// Timeouts stay unknown. Absent only after a completed read that did not contain the id,
+// and only if a later read in the budget did not find it.
+func (e *Engine) reconcileStopPlaced(ctx context.Context, stopIdx int64) stopLook {
 	if e.HTTP == nil || stopIdx == 0 {
-		return false
+		return stopUnknown
 	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(stopReconcileBudget)
+	lastAbsent := false
 	for {
-		octx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		attempt := stopReconcileAttempt
+		if remain := time.Until(deadline); remain < attempt {
+			attempt = remain
+		}
+		if attempt <= 0 {
+			break
+		}
+		octx, cancel := context.WithTimeout(context.Background(), attempt)
 		_, err := e.HTTP.OrderByClient(octx, e.Cfg.AccountIndex, stopIdx)
 		cancel()
 		if err == nil {
-			return true
+			return stopPlaced
+		}
+		if lighter.IsOrderAbsent(err) {
+			lastAbsent = true
 		}
 		if !time.Now().Before(deadline) {
-			return false
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return false
-		case <-time.After(100 * time.Millisecond):
+			if lastAbsent {
+				return stopAbsent
+			}
+			return stopUnknown
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
+	if lastAbsent {
+		return stopAbsent
+	}
+	return stopUnknown
+}
+
+// abortMissingStop runs only after REST has said the stop is not on the book.
+// The fill stays a trade. CancelAll happens inside ensureFlat, and only once the account is flat.
+func (e *Engine) abortMissingStop(ctx context.Context, w store.Window, side string, fillPx, fillTS, usedQty, fee, eq, stopPx float64, stopIdx int64, stopErr error) error {
+	e.alert(ctx, "error", "stop_missing", fmt.Sprintf("не удалось поставить стоп %.2f после fill %.2f: %v; закрываю позицию", stopPx, fillPx, stopErr))
+	entryTS := fillTS
+	if entryTS <= 0 {
+		entryTS = e.unix()
+	}
+	w.Side = side
+	w.LighterEntryTS = sql.NullFloat64{Float64: entryTS, Valid: true}
+	w.LighterEntryPx = sql.NullFloat64{Float64: fillPx, Valid: true}
+	w.Qty = sql.NullFloat64{Float64: usedQty, Valid: true}
+	w.Notional = sql.NullFloat64{Float64: usedQty * fillPx, Valid: true}
+	w.FeesUSD = sql.NullFloat64{Float64: fee, Valid: true}
+	w.StopPx = sql.NullFloat64{Float64: stopPx, Valid: true}
+	w.State = StateInPosition
+	w.ExitReason = ""
+	w.SkipReason = ""
+	e.stampClock(&w)
+	e.saveWindow(ctx, w)
+	e.mu.Lock()
+	e.pos = &livePos{
+		WindowTS: w.WindowTS, Side: side, Qty: usedQty, Notional: usedQty * fillPx,
+		EntryPx: fillPx, EntryTS: entryTS, EquityBefore: eq, Fees: fee,
+		StopClientIdx: stopIdx, StopPx: stopPx, ArmedAt: time.Now(),
+	}
+	e.mu.Unlock()
+	closeErr := e.ensureFlat(ctx, "stop_missing")
+	e.halt(ctx, "stop_missing")
+	if closeErr != nil {
+		// Halt retries flatten. Do not CancelAll while the account may still be open:
+		// that is what removes a stop the reconcile read had not yet caught up to.
+		e.Log.Error("flatten after missing stop failed", "err", closeErr)
+		return fmt.Errorf("place stop: %w; emergency flatten: %v", stopErr, closeErr)
+	}
+	e.mu.Lock()
+	e.pos = nil
+	e.mu.Unlock()
+	w.State = "exit_pending"
+	w.ExitReason = "stop_missing"
+	e.saveWindow(ctx, w)
+	e.flogWindow("exit", w)
+	e.Log.Info("stop_missing flat", "ts", w.WindowTS, "entry", fillPx, "stop", stopPx)
+	return e.sleepToExit(ctx, w.WindowTS)
 }

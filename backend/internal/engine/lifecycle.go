@@ -120,7 +120,9 @@ func (e *Engine) tick(ctx context.Context) error {
 	e.retryNakedFlatten(ctx)
 	if e.isHalted() {
 		e.setState(StateHalt)
-		_ = e.ensureFlat(ctx, "halt")
+		if err := e.ensureFlat(ctx, "halt"); err == nil {
+			e.noteHaltedFlat(ctx)
+		}
 		return clock.SleepUntil(ctx, time.Now().Add(time.Second), time.Now)
 	}
 	now := e.now()

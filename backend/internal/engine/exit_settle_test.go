@@ -377,6 +377,44 @@ func TestEnsureFlatResendsWhenInFlightStillOpen(t *testing.T) {
 	}
 }
 
+func TestFinalizeDefersWhenCloseDoesNotFit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Unix()
+	ts := now - (now % 300) - 300
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = st.InsertWindow(ctx, store.Window{WindowTS: ts, Side: strategy.SideLong, State: StateInPosition})
+
+	e := New(testConfig(), st, nil, nil, nil, nil, nil, nil, nil)
+	e.skipWaitNext = true
+	pos := &livePos{
+		WindowTS: ts, Side: strategy.SideLong, Qty: 0.00041, Notional: 24.6,
+		EntryPx: 60104.5, EntryTS: float64(ts + 1), EquityBefore: 25,
+		StopPx: 60029, ArmedAt: time.Now().Add(-time.Minute),
+	}
+	e.pos = pos
+	err = e.finalizePosition(ctx, pos, "", 0, 0)
+	if !errors.Is(err, errSettleDeferred) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if e.pos == nil || e.pos.WindowTS != ts {
+		t.Fatal("position must stay until cancel and the reduce both fit")
+	}
+	w, err := st.GetWindow(ctx, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.State == "exit_pending" || w.ExitReason == "window_close" {
+		t.Fatalf("window booked closed without an exit: state=%q reason=%q", w.State, w.ExitReason)
+	}
+}
+
 func TestCloseBudgetLeavesTheStop(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(200*time.Millisecond))
 	defer cancel()

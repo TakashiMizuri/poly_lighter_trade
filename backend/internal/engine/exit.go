@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -14,6 +15,10 @@ import (
 	"poly-lighter.trade/bot/internal/strategy"
 )
 
+// errSettleDeferred means the window is still open: there was not enough time to
+// cancel the stop and send the reduce, so the position and the stop stay.
+var errSettleDeferred = errors.New("settle deferred")
+
 // accountFlat is three-valued: network errors are Unknown, never "still open".
 type accountFlat struct {
 	Known bool
@@ -23,6 +28,9 @@ type accountFlat struct {
 
 func (e *Engine) settleWindow(ctx context.Context, pos *livePos, reason string, px, fee float64) error {
 	if err := e.finalizePosition(ctx, pos, reason, px, fee); err != nil {
+		if errors.Is(err, errSettleDeferred) {
+			return nil
+		}
 		return err
 	}
 	if e.skipWaitNext {
@@ -65,13 +73,21 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 	}
 
 	cancelledStop := false
+	if plan.CancelAll && plan.MarketClose && !closeBudgetLeft(workCtx, 700*time.Millisecond) {
+		// Cancelling the stop and then missing the IOC leaves the position naked.
+		// Do not book the window or drop the position: the next tick closes once
+		// cancel and the reduce both fit.
+		e.Log.Warn("settle: leaving the stop, no time to cancel and close", "reason", reason)
+		e.setState(StateInPosition)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		return errSettleDeferred
+	}
 	if plan.CancelAll && e.Signer != nil {
-		if !closeBudgetLeft(workCtx, 700*time.Millisecond) {
-			// Cancelling the stop and then missing the IOC leaves the position naked.
-			e.Log.Warn("settle: leaving the stop, no time to cancel and close", "reason", reason)
-			plan.CancelAll = false
-			plan.MarketClose = false
-		} else if err := e.Signer.CancelAll(workCtx); err != nil {
+		if err := e.Signer.CancelAll(workCtx); err != nil {
 			e.Log.Warn("cancel orders during settle", "err", err, "reason", reason, "mode", plan.Mode)
 		} else {
 			cancelledStop = true
@@ -373,6 +389,42 @@ func (e *Engine) marketClose(ctx context.Context, pos *livePos) (px, fee float64
 	return e.sendMarketClose(ctx, pos, 800*time.Millisecond)
 }
 
+// noteHaltedFlat books a fill that outlived the failed flatten once the account is flat.
+// Halt retries ensureFlat; this drops the in-memory position only after that succeeds.
+func (e *Engine) noteHaltedFlat(ctx context.Context) {
+	e.mu.Lock()
+	pos := e.pos
+	e.mu.Unlock()
+	if pos == nil || e.Store == nil {
+		return
+	}
+	w, err := e.Store.GetWindow(ctx, pos.WindowTS)
+	if err != nil {
+		e.Log.Warn("halted flat book", "err", err, "window_ts", pos.WindowTS)
+		return
+	}
+	if w.State != "closed" {
+		if w.Side == "" || w.Side == strategy.SideSkip {
+			w.Side = pos.Side
+		}
+		if pos.EntryPx > 0 && !w.LighterEntryPx.Valid {
+			w.LighterEntryPx = sql.NullFloat64{Float64: pos.EntryPx, Valid: true}
+		}
+		if w.ExitReason == "" || w.ExitReason == "skip" {
+			w.ExitReason = "stop_missing"
+		}
+		if !w.LighterExitPx.Valid {
+			w.State = "exit_pending"
+		}
+		e.saveWindow(ctx, w)
+	}
+	e.mu.Lock()
+	if e.pos != nil && e.pos.WindowTS == pos.WindowTS {
+		e.pos = nil
+	}
+	e.mu.Unlock()
+}
+
 // closeBudgetLeft reports whether the context still has room for a cancel plus the IOC.
 func closeBudgetLeft(ctx context.Context, min time.Duration) bool {
 	deadline, ok := ctx.Deadline()
@@ -562,8 +614,9 @@ func (e *Engine) repairUnconfirmedExits(ctx context.Context) {
 	if e.HTTP == nil || e.Store == nil || e.Cfg == nil {
 		return
 	}
-	since := e.now().Add(-24 * time.Hour).Unix()
-	rows, err := e.Store.ListUnconfirmedExits(ctx, since)
+	// No age cutoff. An exit_pending row with no price is still the original trade;
+	// the 24h window is what left 2026-11-24 20:40 and 2026-11-25 11:45 unpriced.
+	rows, err := e.Store.ListUnconfirmedExits(ctx, 0)
 	if err != nil {
 		e.Log.Warn("repair exits", "err", err)
 		return

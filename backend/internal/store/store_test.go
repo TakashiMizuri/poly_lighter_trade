@@ -241,6 +241,49 @@ func TestListUnconfirmedCopiedExit(t *testing.T) {
 	}
 }
 
+func TestListUnconfirmedUsesStopWhenExitMissing(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	w := Window{WindowTS: 5000, Side: "long", ExitReason: "window_close", State: "exit_pending"}
+	w.LighterEntryPx.Float64, w.LighterEntryPx.Valid = 59545.7, true
+	w.Notional.Float64, w.Notional.Valid = 25, true
+	if err := st.InsertWindow(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOrder(ctx, 5000, "stop_loss", "sent", 543500261, "stop-hash", 0.00042, 59471.2, nil); err != nil {
+		t.Fatal(err)
+	}
+	miss := Window{WindowTS: 5001, Side: "short", ExitReason: "stop_missing", State: "exit_pending"}
+	miss.LighterEntryPx.Float64, miss.LighterEntryPx.Valid = 60122.2, true
+	if err := st.InsertWindow(ctx, miss); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOrder(ctx, 5001, "stop_loss", "canceled", 99, "", 0.00042, 60197, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertOrder(ctx, 5001, "exit", "sent", 543500526, "exit-hash", 0.00042, 60127, nil); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListUnconfirmedExits(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows=%d %+v", len(rows), rows)
+	}
+	if rows[0].WindowTS != 5000 || rows[0].ClientIdx != 543500261 {
+		t.Fatalf("stop fallback %+v", rows[0])
+	}
+	if rows[1].WindowTS != 5001 || rows[1].ClientIdx != 543500526 {
+		t.Fatalf("exit preferred over canceled stop %+v", rows[1])
+	}
+}
+
 func TestUpdateWindowFillLagSurvivesLaterSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	st, err := Open(filepath.Join(dir, "bot.db"))

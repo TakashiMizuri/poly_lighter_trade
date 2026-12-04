@@ -3,12 +3,22 @@ package lighter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
 	"strconv"
 	"strings"
 )
+
+// ErrOrderAbsent means accountOrders answered and the client id is not among the orders.
+// A timeout or transport error is not absent: the order may already be live.
+var ErrOrderAbsent = errors.New("lighter order absent")
+
+// IsOrderAbsent reports a completed accountOrders read that did not contain the client id.
+func IsOrderAbsent(err error) bool {
+	return errors.Is(err, ErrOrderAbsent)
+}
 
 type Fill struct {
 	MarketID  uint16
@@ -315,5 +325,5 @@ func (c *HTTPClient) OrderByClient(ctx context.Context, accountIndex, clientIdx 
 			Status:    strField(m, "status"),
 		}, nil
 	}
-	return ExchangeOrder{}, fmt.Errorf("order %d not found", clientIdx)
+	return ExchangeOrder{}, fmt.Errorf("%w: %d", ErrOrderAbsent, clientIdx)
 }

@@ -467,29 +467,39 @@ type UnconfirmedExit struct {
 	TxHash    string
 }
 
-// ListUnconfirmedExits returns recent window closes that still need a tape price.
-// One row per window: the earliest exit order.
+// ListUnconfirmedExits returns window closes that still need a tape price.
+// The exit order is preferred. A window that never got an exit row is matched
+// by its live stop client id, which is how a stop fill becomes the exit price.
+// since is an inclusive lower bound on window_ts; 0 keeps every unpriced close.
 func (s *Store) ListUnconfirmedExits(ctx context.Context, since int64) ([]UnconfirmedExit, error) {
 	if s == nil {
 		return nil, nil
 	}
 	rows, err := s.DB.QueryContext(ctx, `
 SELECT w.window_ts, w.side, IFNULL(w.lighter_entry_px,0), IFNULL(w.notional,0), IFNULL(w.fees_usd,0),
-       o.client_order_index, IFNULL(o.tx_hash,'')
+       COALESCE(o.client_order_index, s.client_order_index),
+       COALESCE(NULLIF(o.tx_hash, ''), IFNULL(s.tx_hash, ''))
 FROM windows w
-JOIN orders o ON o.id = (
+LEFT JOIN orders o ON o.id = (
   SELECT MIN(id) FROM orders
   WHERE window_ts = w.window_ts AND kind = 'exit' AND IFNULL(client_order_index,0) != 0
 )
+LEFT JOIN orders s ON s.id = (
+  SELECT MIN(id) FROM orders
+  WHERE window_ts = w.window_ts AND kind = 'stop_loss' AND IFNULL(client_order_index,0) != 0
+    AND status != 'canceled'
+)
 WHERE w.window_ts >= ?
-  AND w.exit_reason = 'window_close'
+  AND w.exit_reason IN ('window_close', 'stop_missing')
   AND w.side IN ('long','short')
   AND w.lighter_entry_px IS NOT NULL
+  AND (o.client_order_index IS NOT NULL OR s.client_order_index IS NOT NULL)
   AND (
     w.lighter_exit_px IS NULL
     OR w.pnl_usd IS NULL
     OR ABS(w.lighter_exit_px - w.lighter_entry_px) < 1e-6
-  )`, since)
+  )
+ORDER BY w.window_ts`, since)
 	if err != nil {
 		return nil, err
 	}
