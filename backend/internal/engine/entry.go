@@ -273,7 +273,7 @@ func (e *Engine) decide(ctx context.Context, ts int64) error {
 	}
 
 	tFill := time.Now()
-	fillPx, fillQty, fee, fillUnix, oversize := e.confirmLiveFill(ctx, meta, clientIdx, txHash, qty, px)
+	fillPx, fillQty, fee, fillUnix, oversize, noFill := e.confirmLiveFill(ctx, meta, clientIdx, txHash, qty, px)
 	e.traceDur("fill_wait", tFill)
 	if oversize != nil {
 		_ = e.ensureFlat(ctx, "unexpected_entry_size")
@@ -285,13 +285,21 @@ func (e *Engine) decide(ctx context.Context, ts int64) error {
 	}
 	if fillQty <= 0 {
 		e.alert(ctx, "error", "entry", "ордер отправлен, филла нет — flatten")
-		flattenErr := e.ensureFlat(ctx, "entry_unfilled")
-		if flattenErr != nil {
-			e.Log.Error("flatten after unconfirmed entry failed", "err", flattenErr)
-			e.alert(ctx, "error", "entry_unconfirmed", "не подтверждённый вход; аварийное закрытие не подтверждено, HALT")
+		flat, _, flatErr := e.isFlat(ctx)
+		var cancelErr error
+		if flatErr != nil || !flat {
+			flattenErr := e.ensureFlat(ctx, "entry_unfilled")
+			if flattenErr != nil {
+				e.Log.Error("flatten after unconfirmed entry failed", "err", flattenErr)
+				e.alert(ctx, "error", "entry_unconfirmed", "не подтверждённый вход; аварийное закрытие не подтверждено, HALT")
+			} else if err := e.Signer.CancelAll(ctx); err != nil {
+				cancelErr = err
+				e.Log.Error("cancel orders after unconfirmed entry failed", "err", err)
+				e.alert(ctx, "error", "entry_unconfirmed", "позиция проверена flat, но отмена остаточных ордеров не подтверждена; HALT")
+			}
 		} else if err := e.Signer.CancelAll(ctx); err != nil {
-			// Only cancel after flat has been confirmed. If flatten failed, retain
-			// any protective reduce-only order while the bot is halted.
+			// Only cancel after the account read already said flat.
+			cancelErr = err
 			e.Log.Error("cancel orders after unconfirmed entry failed", "err", err)
 			e.alert(ctx, "error", "entry_unconfirmed", "позиция проверена flat, но отмена остаточных ордеров не подтверждена; HALT")
 		}
@@ -300,10 +308,20 @@ func (e *Engine) decide(ctx context.Context, ts int64) error {
 		w.ExitReason = "skip"
 		w.FillLagMS = sql.NullFloat64{}
 		e.stampClock(&w)
-		e.bumpLateStreak(ctx, true)
-		// A sent entry with no confirmed fill is an ambiguous exchange state.
-		// Stop all future entries even if the immediate position query said flat.
-		e.halt(ctx, "entry_unconfirmed")
+		// Halt only while the order might still be live or might have filled.
+		// A terminal zero-fill, or a completed read that finds no order, no
+		// position and no matching print, is a missed IOC — the next window
+		// may trade. A timeout is not that proof.
+		certain := flatErr == nil && flat && cancelErr == nil && (noFill || e.entryOrderGone(ctx, clientIdx, txHash))
+		if certain {
+			e.Log.Info("entry order absent on venue; skip without halt", "client_idx", clientIdx, "tx", txHash)
+			if e.Store != nil {
+				_ = e.Store.UpdateOrderFill(ctx, clientIdx, "canceled", px)
+			}
+		} else {
+			e.bumpLateStreak(ctx, true)
+			e.halt(ctx, "entry_unconfirmed")
+		}
 		e.saveWindow(ctx, w)
 		e.flogWindow("skip", w)
 		return e.sleepToExit(ctx, ts)
@@ -460,9 +478,9 @@ func (e *Engine) finishSkip(ctx context.Context, w store.Window, reason, msg str
 
 const entryFillConfirm = 5 * time.Second
 
-func (e *Engine) confirmLiveFill(ctx context.Context, meta lighter.MarketMeta, clientIdx int64, txHash string, wantQty, fallbackPx float64) (px, qty, fee, unix float64, oversized error) {
+func (e *Engine) confirmLiveFill(ctx context.Context, meta lighter.MarketMeta, clientIdx int64, txHash string, wantQty, fallbackPx float64) (px, qty, fee, unix float64, oversized error, noFill bool) {
 	if e.HTTP == nil {
-		return fallbackPx, 0, 0, 0, nil
+		return fallbackPx, 0, 0, 0, nil, false
 	}
 	res := e.HTTP.ConfirmFill(ctx, lighter.ConfirmFillOpts{
 		AccountIndex: e.Cfg.AccountIndex,
@@ -477,9 +495,52 @@ func (e *Engine) confirmLiveFill(ctx context.Context, meta lighter.MarketMeta, c
 		UsePosition:  true,
 	})
 	if res.Qty <= 0 {
-		e.Log.Warn("fill not confirmed", "client_idx", clientIdx, "hash", txHash, "want_qty", wantQty)
+		e.Log.Warn("fill not confirmed", "client_idx", clientIdx, "hash", txHash, "want_qty", wantQty, "no_fill", res.NoFill)
 	}
-	return res.Px, res.Qty, res.Fee, res.Unix, res.Oversize
+	return res.Px, res.Qty, res.Fee, res.Unix, res.Oversize, res.NoFill
+}
+
+// entryOrderGone is true only after a completed read proves the entry is not
+// live and did not trade. Transport errors and a bare timeout are false.
+func (e *Engine) entryOrderGone(ctx context.Context, clientIdx int64, txHash string) bool {
+	if e.HTTP == nil || e.Cfg == nil || clientIdx == 0 {
+		return false
+	}
+	meta, ok := e.Markets[e.Cfg.Symbol]
+	if !ok {
+		return false
+	}
+	octx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	order, err := e.HTTP.OrderByClient(octx, e.Cfg.AccountIndex, clientIdx)
+	cancel()
+	if err == nil {
+		return lighter.ZeroFillTerminal(order)
+	}
+	if !lighter.IsOrderAbsent(err) {
+		e.Log.Warn("entry order lookup failed", "err", err, "client_idx", clientIdx)
+		return false
+	}
+	actx, acancel := context.WithTimeout(context.Background(), 2*time.Second)
+	acc, aerr := e.HTTP.AccountUrgent(actx, e.Cfg.AccountIndex)
+	acancel()
+	if aerr != nil {
+		e.Log.Warn("entry flat check failed", "err", aerr, "client_idx", clientIdx)
+		return false
+	}
+	if _, open := acc.Position(e.Cfg.Symbol, meta.MarketID); open {
+		return false
+	}
+	tctx, tcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	fills, terr := e.HTTP.AccountTradesUrgent(tctx, e.Cfg.AccountIndex, meta.MarketID, 100)
+	tcancel()
+	if terr != nil {
+		e.Log.Warn("entry tape check failed", "err", terr, "client_idx", clientIdx)
+		return false
+	}
+	if _, q, _, _ := lighter.VWAP(lighter.FillsMatching(fills, clientIdx, txHash)); q > 0 {
+		return false
+	}
+	return true
 }
 
 type stopLook int

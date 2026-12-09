@@ -81,4 +81,44 @@ func TestConfirmFillWaitsForTerminalOrFullSize(t *testing.T) {
 	if got.Qty < 0.00019 || got.Qty > 0.00021 {
 		t.Fatalf("terminal = %+v", got)
 	}
+	if got.NoFill {
+		t.Fatal("partial cancel is a fill")
+	}
+}
+
+func TestConfirmFillTerminalZeroIsNoFill(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/account":
+			_, _ = w.Write([]byte(`{"code":200,"accounts":[{"account_index":7,"positions":[{"market_id":1,"symbol":"BTC","position":"0","sign":0}]}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":200,"trades":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	zero := NewStream("ws://unused", 7, 1, nil, nil)
+	zero.handle([]byte(`{"type":"update/account_orders","orders":{"1":[{
+		"client_order_index":404800031,"filled_base_amount":"0","filled_quote_amount":"0","status":"canceled-not-enough-liquidity"
+	}]}}`))
+	c := NewHTTP(srv.URL)
+	c.Stream = zero
+	started := time.Now()
+	got := c.ConfirmFill(context.Background(), ConfirmFillOpts{
+		AccountIndex: 7,
+		MarketID:     1,
+		Symbol:       "BTC",
+		ClientIdx:    404800031,
+		WantQty:      0.00059,
+		SizeDecimals: 5,
+		Budget:       3 * time.Second,
+		UsePosition:  true,
+	})
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("zero-fill cancel waited %s", elapsed)
+	}
+	if got.Qty != 0 || !got.NoFill {
+		t.Fatalf("zero-fill = %+v", got)
+	}
 }

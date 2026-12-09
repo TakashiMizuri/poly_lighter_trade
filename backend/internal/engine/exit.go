@@ -629,21 +629,34 @@ func (e *Engine) repairUnconfirmedExits(ctx context.Context) {
 		e.Log.Warn("repair exits: market missing", "symbol", e.Cfg.Symbol)
 		return
 	}
-	fills, err := e.HTTP.AccountTrades(ctx, e.Cfg.AccountIndex, meta.MarketID, 100)
-	if err != nil {
-		e.Log.Warn("repair exits: trades", "err", err, "n", len(rows))
-		return
+	fills, terr := e.HTTP.AccountTrades(ctx, e.Cfg.AccountIndex, meta.MarketID, 100)
+	if terr != nil {
+		e.Log.Warn("repair exits: trades", "err", terr, "n", len(rows))
 	}
 	for _, row := range rows {
-		px, qty, fee, _ := lighter.VWAP(lighter.FillsMatching(fills, row.ClientIdx, row.TxHash))
+		px, qty, fee := 0.0, 0.0, 0.0
+		fromOrder := false
+		if terr == nil {
+			px, qty, fee, _ = lighter.VWAP(lighter.FillsMatching(fills, row.ClientIdx, row.TxHash))
+		}
 		if qty <= 0 || px <= 0 {
-			continue
+			order, oerr := e.HTTP.OrderByClient(ctx, e.Cfg.AccountIndex, row.ClientIdx)
+			if oerr != nil || order.FilledBase <= 0 || order.FilledQuote <= 0 {
+				continue
+			}
+			px = order.FilledQuote / order.FilledBase
+			qty = order.FilledBase
+			fromOrder = true
 		}
 		if err := e.bookExitFill(ctx, row, px, fee); err != nil {
 			e.Log.Warn("repair exit", "err", err, "window_ts", row.WindowTS)
 			continue
 		}
-		e.Log.Info("repaired exit from tape", "window_ts", row.WindowTS, "px", px, "client_idx", row.ClientIdx)
+		if fromOrder {
+			e.Log.Info("repaired exit from order", "window_ts", row.WindowTS, "px", px, "client_idx", row.ClientIdx)
+		} else {
+			e.Log.Info("repaired exit from tape", "window_ts", row.WindowTS, "px", px, "client_idx", row.ClientIdx)
+		}
 	}
 }
 

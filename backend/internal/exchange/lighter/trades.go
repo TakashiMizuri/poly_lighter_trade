@@ -231,11 +231,28 @@ func VWAP(fills []Fill) (px, qty, fee, fillUnix float64) {
 }
 
 type ExchangeOrder struct {
-	ClientIdx int64
-	CreatedAt int64
-	Timestamp int64
-	TxTime    int64
-	Status    string
+	ClientIdx   int64
+	CreatedAt   int64
+	Timestamp   int64
+	TxTime      int64
+	Status      string
+	FilledBase  float64
+	FilledQuote float64
+}
+
+// ZeroFillTerminal is a completed order row whose executed size is zero.
+// Status filled, in-progress, or any positive filled_base is not zero.
+func ZeroFillTerminal(o ExchangeOrder) bool {
+	if o.FilledBase > 1e-12 {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(o.Status))
+	switch s {
+	case "canceled", "rejected", "expired":
+		return true
+	default:
+		return strings.HasPrefix(s, "canceled-")
+	}
 }
 
 func (o ExchangeOrder) Unix() float64 {
@@ -318,11 +335,13 @@ func (c *HTTPClient) OrderByClient(ctx context.Context, accountIndex, clientIdx 
 			continue
 		}
 		return ExchangeOrder{
-			ClientIdx: idx,
-			CreatedAt: int64(intField(m, "created_at")),
-			Timestamp: int64(intField(m, "timestamp")),
-			TxTime:    int64(intField(m, "transaction_time")),
-			Status:    strField(m, "status"),
+			ClientIdx:   idx,
+			CreatedAt:   int64(intField(m, "created_at")),
+			Timestamp:   int64(intField(m, "timestamp")),
+			TxTime:      int64(intField(m, "transaction_time")),
+			Status:      strField(m, "status"),
+			FilledBase:  floatField(m, "filled_base_amount"),
+			FilledQuote: floatField(m, "filled_quote_amount"),
 		}, nil
 	}
 	return ExchangeOrder{}, fmt.Errorf("%w: %d", ErrOrderAbsent, clientIdx)

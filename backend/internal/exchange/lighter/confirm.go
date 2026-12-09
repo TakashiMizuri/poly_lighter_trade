@@ -23,9 +23,12 @@ type ConfirmFillOpts struct {
 }
 
 // ConfirmFillResult is the reconciled fill (or empty qty if unconfirmed).
+// NoFill is set only when the venue order is terminal and every completed read
+// of that order shows no executed size. A timeout leaves NoFill false.
 type ConfirmFillResult struct {
 	Px, Qty, Fee, Unix float64
 	Oversize           error
+	NoFill             bool
 }
 
 // ConfirmFill waits for a fill via the stream, the trade tape, and optionally the account position.
@@ -48,9 +51,13 @@ func (c *HTTPClient) ConfirmFill(ctx context.Context, opts ConfirmFillOpts) Conf
 	for {
 		var streamPx, streamQty, streamFee float64
 		streamTerm := false
+		terminalZero := false
 		if c.Stream != nil {
 			if px, qty, fee, term, ok := c.Stream.FillState(opts.ClientIdx); ok && qty > 0 && px > 0 {
 				streamPx, streamQty, streamFee, streamTerm = px, qty, fee, term
+			} else if term && qty <= 0 {
+				streamTerm = true
+				terminalZero = true
 			}
 		}
 		settled := fillSettled(streamQty, streamTerm, opts.WantQty, lot)
@@ -58,20 +65,27 @@ func (c *HTTPClient) ConfirmFill(ctx context.Context, opts ConfirmFillOpts) Conf
 			return adoptFill(out, streamPx, streamQty, streamFee, 0)
 		}
 
+		tapeOK := false
 		if !(settled && streamFee > 0) {
 			fills, err := c.AccountTradesUrgent(ctx, opts.AccountIndex, opts.MarketID, 100)
 			if err == nil {
+				tapeOK = true
 				if p, q, f, u := VWAP(FillsMatching(fills, opts.ClientIdx, opts.TxHash)); q > 0 {
 					out = adoptFill(out, p, q, f, u)
+					terminalZero = false
 				}
 			}
 		}
 		out = adoptFill(out, streamPx, streamQty, streamFee, 0)
 
+		posKnownFlat := !opts.UsePosition
 		if opts.UsePosition {
 			acc, aerr := c.AccountUrgent(ctx, opts.AccountIndex)
 			if aerr == nil {
+				posKnownFlat = true
 				if p, open := acc.Position(opts.Symbol, opts.MarketID); open && p.Size > 0 {
+					posKnownFlat = false
+					terminalZero = false
 					if opts.WantQty > 0 && p.Size > opts.WantQty+lot {
 						out.Oversize = fmt.Errorf("position %.8f exceeded requested %.8f", p.Size, opts.WantQty)
 						out = adoptFill(out, p.AvgEntry, p.Size, 0, 0)
@@ -93,6 +107,13 @@ func (c *HTTPClient) ConfirmFill(ctx context.Context, opts ConfirmFillOpts) Conf
 		}
 
 		if fillSettled(out.Qty, streamTerm, opts.WantQty, lot) && out.Qty > 0 && out.Px > 0 {
+			return out
+		}
+		// Terminal order with no size, a completed empty tape, and — when the
+		// entry path asked for it — a completed flat account read. A failed
+		// tape or account read is not proof.
+		if terminalZero && tapeOK && out.Qty <= 0 && posKnownFlat {
+			out.NoFill = true
 			return out
 		}
 		if !time.Now().Before(deadline) {

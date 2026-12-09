@@ -477,13 +477,13 @@ tar czf /tmp/poly-lighter-diagnostic.tar.gz -C /tmp poly-lighter-diagnostic
 ls -lh /tmp/poly-lighter-diagnostic.tar.gz
 ```
 
-На Windows (PowerShell):
+На Windows архив забирает и сразу раскладывает скрипт. В корень репозитория и в `poly-lighter-diagnostic/` ничего не пишется: следующий снимок не затирает предыдущий.
 
 ```powershell
-scp root@45.134.218.19:/tmp/poly-lighter-diagnostic.tar.gz C:\All\Develop\poly_lighter_trade\
+python scripts/fetch_diagnostic.py --host root@45.134.218.19
 ```
 
-В чат: «архив готов».
+Папка — диапазон окон UTC из `data/bot-snap.db`: `diagnostics/2026-11-24T1715Z--2026-11-28T0205Z`. Если папка с таким диапазоном уже есть, скрипт останавливается и ничего не удаляет. В чат: путь, который он напечатал.
 
 ### 11.2 `web` не стартовал (`bot` unhealthy)
 

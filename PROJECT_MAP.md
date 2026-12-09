@@ -3,7 +3,7 @@
 Краткая навигация для ИИ и людей. Детали стратегии — в `docs/`, деплой — в `INSTRUCTIONS.md`.  
 **Обновляй эту карту**, когда меняется структура, ответственность пакетов или критичные потоки.
 
-Последняя актуализация: 2026-12-04 (после гейта сразу IOC, без GET счёта на `:00`; DNS/dial до записи заявки — skip venue; прогрев помнит IP Lighter).
+Последняя актуализация: 2026-12-09 (снимок прода с VPS скрипт кладёт в `diagnostics/<диапазон окон>/`, прошлый снимок не затирает; пропущенный IOC без филла не ставит HALT, если ордер точно не на бирже; зависший выход оценивается по filled quote ордера, когда лента его уже не держит).
 
 ---
 
@@ -33,7 +33,7 @@ poly_lighter_trade/
 ├── docker-compose.yml
 ├── .env.example
 ├── deploy/                   # Caddyfile (опционально, осторожно с Donchian)
-├── scripts/                  # helpers (offset, live_vs_backtest.py)
+├── scripts/                  # helpers (offset, live_vs_backtest.py, fetch_diagnostic.py)
 ├── backend/
 │   ├── cmd/bot/main.go       # entrypoint процесса
 │   └── internal/
@@ -56,7 +56,7 @@ poly_lighter_trade/
         └── components/ui/    # UI-kit
 ```
 
-Не коммитить: `.env`, `data/`, сырые diagnostic-дампы с секретами.
+Не коммитить: `.env`, `data/`, `diagnostics/`, `poly-lighter-diagnostic/`, сырые дампы с секретами.
 
 ---
 
@@ -77,12 +77,12 @@ main.go
        → settle: one reduce; on the boundary, no pre-close tape and cancel+IOC deadline leaves T+2 for decide; the exit order row is written on its own short context; exit px/PnL only from the tape (refine async)
        → decide refreshes a stale equity/price snapshot once inside the entry budget; the dashboard lag is the local sendTx ack, and a sub-second exchange created_at is stored beside it
        → Lighter stream (wss …/stream) sends jsonapi/sendtx and pushes fills + last; REST is the fallback when the socket is down. A write error after the attempt is ambiguous and is not retried with a new nonce. A stream fill is final when the order is terminal or size has reached the request; trades are deduped by trade id. Ping every 60s, reconnect on drop
-       → a boundary close does not cancel the stop unless the IOC still fits; if both do not fit, the position stays and the window is not booked closed. An unpriced exit is repaired on a timer from the exit order, or from the stop client id when no exit row exists
+       → a boundary close does not cancel the stop unless the IOC still fits; if both do not fit, the position stays and the window is not booked closed. An unpriced exit is repaired on a timer from the tape, then from the order's filled quote, using the exit client id or the stop client id when no exit row exists
        → shadow binance (shadow columns only)
   ↔ api.Server (dashboard, kill/resume, status)
 ```
 
-**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); потерянный ack стопа — unknown, не `stop_missing`, и `cancel_all` только после подтверждённого flat; выход на границе не считается fill, пока лента не подтвердила цену; один in-flight reduce, пока счёт не flat; flatten/prewarm; entry_unconfirmed; общий VPS clock с Donchian.
+**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); потерянный ack стопа — unknown, не `stop_missing`, и `cancel_all` только после подтверждённого flat; выход на границе не считается fill, пока лента или filled quote ордера не дали цену; один in-flight reduce, пока счёт не flat; flatten/prewarm; `entry_unconfirmed` — HALT, пока чтение ордера не завершилось. Терминальный нулевой филл, либо absent + flat + пустая лента, это skip без HALT; таймаут по-прежнему HALT. Общий VPS clock с Donchian.
 
 ---
 

@@ -1,6 +1,10 @@
 # secrets & runtime
 .env
 .env.a
+# prod diagnostic dumps: one folder per window range, never commit
+diagnostics/
+poly-lighter-diagnostic/
+poly-lighter-diagnostic.tar.gz
 testnet.txt
 mainnet.txt
 data/
