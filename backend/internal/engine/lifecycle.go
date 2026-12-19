@@ -37,6 +37,7 @@ func (e *Engine) Bootstrap(ctx context.Context) error {
 			e.Log.Info("leverage set", "symbol", e.Cfg.Symbol, "leverage", e.Cfg.Leverage)
 		}
 	}
+	e.restoreUnsettledWindow(ctx)
 	if err := e.ensureFlat(ctx, "boot"); err != nil {
 		e.Log.Error("boot flatten", "err", err)
 		e.halt(ctx, "boot_flatten")
@@ -67,6 +68,7 @@ func (e *Engine) Bootstrap(ctx context.Context) error {
 
 func (e *Engine) Run(ctx context.Context) {
 	go e.repairExitsLoop(ctx)
+	go e.watchStopPrices(ctx)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -132,15 +134,40 @@ func (e *Engine) tick(ctx context.Context) error {
 	pos := e.pos
 	e.mu.Unlock()
 	if pos != nil {
+		exitAt := time.Unix(pos.WindowTS, 0).UTC().Add(time.Duration(clock.WindowSec)*time.Second - e.Cfg.ExitEarly)
+		// The scheduled close must not start with an account/price probe: those
+		// calls can take seconds and used to push the reduce past the boundary.
+		// A stop breach already observed by the stream watcher is still handled
+		// first, using its saved price.
+		if !now.Before(exitAt) {
+			if !e.Cfg.DryRun && e.Signer != nil {
+				if hit := e.takeStopHit(pos.WindowTS); hit != nil {
+					if reason, px, fee, ok := e.resolveStopWatchdogAt(ctx, pos, hit.Px); ok {
+						return e.settleWindow(ctx, pos, reason, px, fee)
+					}
+				}
+			}
+			return e.settleWindow(ctx, pos, "", 0, 0)
+		}
 		if !e.Cfg.DryRun && e.Signer != nil {
-			if reason, px, fee, ok := e.detectExit(ctx, pos); ok {
+			// Price protection goes before any account read. A stream update
+			// may have recorded the breach while this loop was busy elsewhere.
+			if hit := e.takeStopHit(pos.WindowTS); hit != nil {
+				if reason, px, fee, ok := e.resolveStopWatchdogAt(ctx, pos, hit.Px); ok {
+					return e.settleWindow(ctx, pos, reason, px, fee)
+				}
+			}
+			// Do not start a probe that could outlive the remaining lead. The
+			// exchange-native stop stays live; the scheduled reduce runs at exitAt.
+			if exitAt.Sub(now) <= 250*time.Millisecond {
+				return e.waitForPositionTick(ctx, exitAt, pos)
+			}
+			// Local stop watchdog (SLA backup for native SL). Polls flatness first
+			// so we do not CancelAll a live exchange stop on DNS flaps.
+			if reason, px, fee, ok := e.resolveStopWatchdog(ctx, pos); ok {
 				return e.settleWindow(ctx, pos, reason, px, fee)
 			}
-		}
-		// Local stop watchdog (SLA backup for native SL). Polls flatness first
-		// so we do not CancelAll a live exchange stop on DNS flaps.
-		if !e.Cfg.DryRun && e.Signer != nil {
-			if reason, px, fee, ok := e.resolveStopWatchdog(ctx, pos); ok {
+			if reason, px, fee, ok := e.detectExit(ctx, pos); ok {
 				return e.settleWindow(ctx, pos, reason, px, fee)
 			}
 		} else if e.Cfg.DryRun && pos.StopPx > 0 {
@@ -149,13 +176,13 @@ func (e *Engine) tick(ctx context.Context) error {
 				return e.settleWindow(ctx, pos, "stop", px, 0)
 			}
 		}
+		now = e.now()
+		if !now.Before(exitAt) {
+			return e.settleWindow(ctx, pos, "", 0, 0)
+		}
 		if now.Sub(time.Unix(0, int64(pos.EntryTS*1e9))) > e.Cfg.HaltPositionMax && pos.EntryTS > 0 {
 			e.halt(ctx, "position_over_6m")
 			return e.settleWindow(ctx, pos, "halt_age", 0, 0)
-		}
-		exitAt := time.Unix(pos.WindowTS, 0).UTC().Add(time.Duration(clock.WindowSec)*time.Second - e.Cfg.ExitEarly)
-		if now.After(exitAt) || now.Equal(exitAt) {
-			return e.settleWindow(ctx, pos, "", 0, 0)
 		}
 		nextTS := pos.WindowTS + clock.WindowSec
 		nextOpen := time.Unix(nextTS, 0).UTC()
@@ -176,7 +203,7 @@ func (e *Engine) tick(ctx context.Context) error {
 		if pollAt.After(exitAt) {
 			pollAt = exitAt
 		}
-		return clock.SleepUntil(ctx, pollAt, e.now)
+		return e.waitForPositionTick(ctx, pollAt, pos)
 	}
 
 	// Restart mid-window: never enter the boot window.

@@ -237,6 +237,39 @@ func TestSendTxWriteErrorIsAckLost(t *testing.T) {
 	}
 }
 
+func TestStreamPriceUpdatesCoalesce(t *testing.T) {
+	s := NewStream("ws://unused", 1, 1, nil, nil)
+	updates := s.PriceUpdates()
+	select {
+	case <-updates:
+		t.Fatal("unexpected update before a price frame")
+	default:
+	}
+	s.setPrice("60100", "60090")
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("price frame did not wake the waiter")
+	}
+	// The waiter was busy: two more frames must not block the stream reader and
+	// coalesce into one wake-up. The next wake still sees the latest price.
+	s.setPrice("60101", "60091")
+	s.setPrice("60102", "60092")
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("coalesced update missing")
+	}
+	select {
+	case <-updates:
+		t.Fatal("burst must coalesce to one pending signal")
+	default:
+	}
+	if px, ok := s.FreshLastPrice(); !ok || px != 60102 {
+		t.Fatalf("latest price %v ok=%v", px, ok)
+	}
+}
+
 func mathAbs(v float64) float64 {
 	if v < 0 {
 		return -v

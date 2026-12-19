@@ -242,8 +242,11 @@ func TestResolveStopWatchdogRemoteFlat(t *testing.T) {
 	if reason != "stop" {
 		t.Fatalf("reason=%q", reason)
 	}
-	if px != 60_300 {
-		t.Fatalf("px=%v", px)
+	if px != 0 {
+		t.Fatalf("px=%v: a last-trade quote is not a confirmed fill price", px)
+	}
+	if pos.StopPath != store.SLPathWatchdog || pos.StopObservedPx != 60_300 {
+		t.Fatalf("stop telemetry path=%q observed=%v", pos.StopPath, pos.StopObservedPx)
 	}
 }
 

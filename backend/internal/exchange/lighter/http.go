@@ -309,7 +309,7 @@ func (c *HTTPClient) ResolveMarkets(ctx context.Context, symbols []string) (map[
 
 func (c *HTTPClient) LastPrice(ctx context.Context, symbol string) (float64, error) {
 	if c != nil && c.Stream != nil {
-		if px, ok := c.Stream.FreshPrice(streamPriceMaxAge); ok {
+		if px, ok := c.Stream.FreshLastPrice(); ok {
 			return px, nil
 		}
 	}

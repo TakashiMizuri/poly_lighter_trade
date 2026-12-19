@@ -269,12 +269,12 @@ ts+300                must be flat; иначе exit_late (+ streak → HALT)
 
 ### 5.6 HOLD (`tick` при `pos != nil`)
 
-Каждую ~1s:
+Ценовой стоп проверяется по каждому обновлению `market_stats` из Lighter WebSocket (in-memory, без HTTP). Watcher только записывает первое пересечение `last ≤/≥ stop` для текущей позиции и будит основной цикл; сетевые account/tape проверки остаются в основном цикле. Обычный опрос watchdog/выхода идёт не реже раза в ~1s и нужен как fallback при устаревшем/отсутствующем стриме.
 
-- `detectExit`: grace 2s после `ArmedAt`; `SeenAcctOpen` выставляется при первом confirmed open; flat без ever-open допускается только после age≥5s (DNS мог скрыть open). Flat → VWAP closing fills → `stop` / `closed_away`.
-- `resolveStopWatchdog` (live): last/mark `StopHit` → poll account ~350ms. Flat → settle remote (tape VWAP, без market close). Open → settle residual (CancelAll + market). Unknown → settle keep-stop (market **без** CancelAll, чтобы не убить live SL). Grace 2s.
+- `detectExit`: grace 2s после `ArmedAt`; `SeenAcctOpen` выставляется при первом confirmed open; flat без ever-open допускается только после age≥5s (DNS мог скрыть open). Flat → VWAP closing fills → `stop` / `closed_away`. Пассивный AccountUrgent ограничен 500 мс, чтобы медленный HTTP не ослеплял ценовой watchdog.
+- `resolveStopWatchdogAt` (live): уже наблюдённый last-trade `StopHit` (из быстрого watcher или свежего стрима) → poll account ~350ms. Flat → settle remote (tape VWAP, без market close). Open → settle residual (CancelAll + market). Unknown → settle keep-stop (market **без** CancelAll, чтобы не убить live SL). Grace 2s. Для метрик пишутся `sl_path=watchdog` и `stop_observed_px`; биржевой путь помечается `sl_path=exchange`.
 - Age &gt; `HaltPositionMax` (default 6m) → halt + settle `halt_age`.
-- `now ≥ ts+300−1.5s` → settle window close.
+- `now ≥ exitAt = ts+300−EXIT_EARLY_SECONDS`: **сначала** сразу planned `window_close`, без account/price-проб. В окне 250 мс до `exitAt` новые сетевые пробы тоже не стартуют (исключение — уже наблюдённый watcher-пробой стопа). Это не даёт AccountUrgent/btcPx утащить reduce за границу.
 - Prewarm следующего окна, если позиция ещё жива.
 
 ### 5.7 EXIT / SETTLE (`settleWindow` → `finalizePosition`)
@@ -289,11 +289,13 @@ Flatness **трёхзначная**: `flat` / `open` / `unknown` (сеть). О�
    - stop/remote + unknown + есть stop tape → как flat (не дублировать close);
    - stop/remote + unknown без tape → market **без** CancelAll;
    - window/halt → CancelAll + market.
-4. `exit_late` + `bumpLateStreak` **только** если финальный poll = confirmed open. Unknown → alert `exit_flat_unknown`, streak не трогаем.
-5. PnL и `ExitReason`: `sl` | `closed_away` | `halt` | `window_close` | … Подтверждённый fill пишет цену и PnL. Без fill на границе цена и PnL остаются пустыми (`state=exit_pending`), ноль в статистику не попадает.
+4. `exit_late` + `bumpLateStreak`: для планового выхода — если settle начался уже после границы, reduce завершился после границы, или на границе финальный poll = confirmed open. Для раннего stop unknown по-прежнему не late. Unknown → alert `exit_flat_unknown`, streak не трогаем.
+5. PnL и `ExitReason`: `sl` | `closed_away` | `halt` | `window_close` | … Только фактический tape/filled order пишет цену и PnL; **last/mark никогда не является fill**. Без fill окно остаётся `state=exit_pending`; repair ищет фактический exit-client-id (или stop-id для SL при отменённом stop) и книгирует fill, затем считает `sl_slip_bps`.
 6. `pos=nil`, shadow async (только shadow-колонки), `waitNextOpen(next)` → `decide(next)`.
 
 **Инвариант границы:** `window_close` не должен съедать T+2 следующего окна. На `nextSoon` ленту до reduce не читаем; cancel+IOC ограничены дедлайном, который оставляет ~1.1 с из T+2 на `decide`. Цена выхода не подменяется ценой входа. `refineExitAsync` дописывает fill отдельным UPDATE. Пока этот close in-flight и счёт не flat, новый вход и повторный reduce запрещены. Arm next — до `exitAt`. Если :00 уже наступило, полный arm не блокирует цикл: его делает `decide` внутри дедлайна входа.
+
+**Аварийный flatten после `exit_pending`:** движок помнит исходный `WindowTS` (и восстанавливает его из `ListUnconfirmedExits` при boot). Reduce пишется в исходное окно, а не в новое пропущенное; после подтверждённого flat его fill проводится через `refineExitAsync`/repair. `entry_unfilled_after_send` завершает окно `state=skip`.
 
 ---
 

@@ -44,7 +44,7 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.DB.Close() }
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 func (s *Store) migrate() error {
 	_, err := s.DB.Exec(`
@@ -145,6 +145,19 @@ CREATE TABLE IF NOT EXISTS bot_state (
 			return err
 		}
 	}
+	if ver < 3 {
+		for _, q := range []string{
+			`ALTER TABLE windows ADD COLUMN sl_path TEXT`,
+			`ALTER TABLE windows ADD COLUMN stop_observed_px REAL`,
+		} {
+			if _, err := s.DB.Exec(q); err != nil && !isSQLiteDuplicateColumn(err) {
+				return fmt.Errorf("migrate v3: %w", err)
+			}
+		}
+		if _, err := s.DB.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?)`, time.Now().Unix()); err != nil {
+			return err
+		}
+	}
 	_ = schemaVersion
 	return nil
 }
@@ -187,6 +200,8 @@ type Window struct {
 	StopPx            sql.NullFloat64 `json:"stop_px"`
 	ExitReason        string          `json:"exit_reason"`
 	SLSlipBps         sql.NullFloat64 `json:"sl_slip_bps"`
+	SLPath            string          `json:"sl_path"`
+	StopObservedPx    sql.NullFloat64 `json:"stop_observed_px"`
 	ClockOffsetMS     sql.NullFloat64 `json:"clock_offset_ms"`
 	ClockRTTMS        sql.NullFloat64 `json:"clock_rtt_ms"`
 	Timings           *Timings        `json:"timings,omitempty"`
@@ -206,8 +221,8 @@ INSERT INTO windows(
   lighter_entry_ts, lighter_entry_px, lighter_exit_ts, lighter_exit_px,
   qty, notional, equity_before, equity_after, pnl_usd, ret_bps, fees_usd,
   entry_lag_ms, fill_lag_ms, shadow_binance_px_t1, shadow_ret_bps, pm_fav, state,
-  stop_px, exit_reason, sl_slip_bps, clock_offset_ms, clock_rtt_ms, timings
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  stop_px, exit_reason, sl_slip_bps, sl_path, stop_observed_px, clock_offset_ms, clock_rtt_ms, timings
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		w.WindowTS, w.DecisionTS, w.QuoteTS, w.PUp, w.PDown, w.Spread, w.QuoteSource, w.Side, w.SkipReason,
 		nullF(w.LighterEntryTS.Float64, w.LighterEntryTS.Valid),
 		nullF(w.LighterEntryPx.Float64, w.LighterEntryPx.Valid),
@@ -229,6 +244,8 @@ INSERT INTO windows(
 		nullF(w.StopPx.Float64, w.StopPx.Valid),
 		w.ExitReason,
 		nullF(w.SLSlipBps.Float64, w.SLSlipBps.Valid),
+		w.SLPath,
+		nullF(w.StopObservedPx.Float64, w.StopObservedPx.Valid),
 		nullF(w.ClockOffsetMS.Float64, w.ClockOffsetMS.Valid),
 		nullF(w.ClockRTTMS.Float64, w.ClockRTTMS.Valid),
 		timingsArg(w.Timings),
@@ -252,7 +269,7 @@ UPDATE windows SET
   lighter_entry_ts=?, lighter_entry_px=?, lighter_exit_ts=?, lighter_exit_px=?,
   qty=?, notional=?, equity_before=?, equity_after=?, pnl_usd=?, ret_bps=?, fees_usd=?,
   entry_lag_ms=?, fill_lag_ms=COALESCE(?, fill_lag_ms), shadow_binance_px_t1=?, shadow_ret_bps=?, pm_fav=?, state=?,
-  stop_px=?, exit_reason=?, sl_slip_bps=?, clock_offset_ms=?, clock_rtt_ms=?, timings=?
+  stop_px=?, exit_reason=?, sl_slip_bps=?, sl_path=?, stop_observed_px=?, clock_offset_ms=?, clock_rtt_ms=?, timings=?
 WHERE window_ts=?`,
 		w.DecisionTS, w.QuoteTS, w.PUp, w.PDown, w.Spread, w.QuoteSource, w.Side, w.SkipReason,
 		nullF(w.LighterEntryTS.Float64, w.LighterEntryTS.Valid),
@@ -275,6 +292,8 @@ WHERE window_ts=?`,
 		nullF(w.StopPx.Float64, w.StopPx.Valid),
 		w.ExitReason,
 		nullF(w.SLSlipBps.Float64, w.SLSlipBps.Valid),
+		w.SLPath,
+		nullF(w.StopObservedPx.Float64, w.StopObservedPx.Valid),
 		nullF(w.ClockOffsetMS.Float64, w.ClockOffsetMS.Valid),
 		nullF(w.ClockRTTMS.Float64, w.ClockRTTMS.Valid),
 		timingsArg(w.Timings),
@@ -290,7 +309,7 @@ SELECT window_ts, IFNULL(decision_ts,0), IFNULL(quote_ts,0), IFNULL(p_up,0), IFN
   lighter_entry_ts, lighter_entry_px, lighter_exit_ts, lighter_exit_px,
   qty, notional, equity_before, equity_after, pnl_usd, ret_bps, fees_usd,
   entry_lag_ms, fill_lag_ms, shadow_binance_px_t1, shadow_ret_bps, pm_fav, IFNULL(state,''),
-  stop_px, IFNULL(exit_reason,''), sl_slip_bps, clock_offset_ms, clock_rtt_ms, IFNULL(timings,'')
+  stop_px, IFNULL(exit_reason,''), sl_slip_bps, IFNULL(sl_path,''), stop_observed_px, clock_offset_ms, clock_rtt_ms, IFNULL(timings,'')
 FROM windows WHERE window_ts=?`, ts)
 	var w Window
 	var timingsRaw string
@@ -298,7 +317,7 @@ FROM windows WHERE window_ts=?`, ts)
 		&w.LighterEntryTS, &w.LighterEntryPx, &w.LighterExitTS, &w.LighterExitPx,
 		&w.Qty, &w.Notional, &w.EquityBefore, &w.EquityAfter, &w.PnLUSD, &w.RetBps, &w.FeesUSD,
 		&w.EntryLagMS, &w.FillLagMS, &w.ShadowBinancePxT1, &w.ShadowRetBps, &w.PMFav, &w.State,
-		&w.StopPx, &w.ExitReason, &w.SLSlipBps, &w.ClockOffsetMS, &w.ClockRTTMS, &timingsRaw)
+		&w.StopPx, &w.ExitReason, &w.SLSlipBps, &w.SLPath, &w.StopObservedPx, &w.ClockOffsetMS, &w.ClockRTTMS, &timingsRaw)
 	w.Timings = parseTimings(timingsRaw)
 	return w, err
 }
@@ -313,7 +332,7 @@ SELECT window_ts, IFNULL(decision_ts,0), IFNULL(quote_ts,0), IFNULL(p_up,0), IFN
   lighter_entry_ts, lighter_entry_px, lighter_exit_ts, lighter_exit_px,
   qty, notional, equity_before, equity_after, pnl_usd, ret_bps, fees_usd,
   entry_lag_ms, fill_lag_ms, shadow_binance_px_t1, shadow_ret_bps, pm_fav, IFNULL(state,''),
-  stop_px, IFNULL(exit_reason,''), sl_slip_bps, clock_offset_ms, clock_rtt_ms, IFNULL(timings,'')
+  stop_px, IFNULL(exit_reason,''), sl_slip_bps, IFNULL(sl_path,''), stop_observed_px, clock_offset_ms, clock_rtt_ms, IFNULL(timings,'')
 FROM windows ORDER BY window_ts DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -327,7 +346,7 @@ FROM windows ORDER BY window_ts DESC LIMIT ?`, limit)
 			&w.LighterEntryTS, &w.LighterEntryPx, &w.LighterExitTS, &w.LighterExitPx,
 			&w.Qty, &w.Notional, &w.EquityBefore, &w.EquityAfter, &w.PnLUSD, &w.RetBps, &w.FeesUSD,
 			&w.EntryLagMS, &w.FillLagMS, &w.ShadowBinancePxT1, &w.ShadowRetBps, &w.PMFav, &w.State,
-			&w.StopPx, &w.ExitReason, &w.SLSlipBps, &w.ClockOffsetMS, &w.ClockRTTMS, &timingsRaw); err != nil {
+			&w.StopPx, &w.ExitReason, &w.SLSlipBps, &w.SLPath, &w.StopObservedPx, &w.ClockOffsetMS, &w.ClockRTTMS, &timingsRaw); err != nil {
 			return nil, err
 		}
 		w.Timings = parseTimings(timingsRaw)
@@ -442,6 +461,17 @@ WHERE window_ts=?`,
 	return err
 }
 
+// UpdateWindowSLSlip stores the stop-loss execution metric once the actual
+// exchange fill is known (it may arrive after the window was first marked
+// exit_pending, via refine or repair).
+func (s *Store) UpdateWindowSLSlip(ctx context.Context, windowTS int64, slipBps float64) error {
+	if s == nil {
+		return nil
+	}
+	_, err := s.DB.ExecContext(ctx, `UPDATE windows SET sl_slip_bps=? WHERE window_ts=?`, slipBps, windowTS)
+	return err
+}
+
 // UpdateWindowShadow writes only the Binance shadow columns.
 func (s *Store) UpdateWindowShadow(ctx context.Context, windowTS int64, px, ret sql.NullFloat64) error {
 	if s == nil {
@@ -487,10 +517,10 @@ LEFT JOIN orders o ON o.id = (
 LEFT JOIN orders s ON s.id = (
   SELECT MIN(id) FROM orders
   WHERE window_ts = w.window_ts AND kind = 'stop_loss' AND IFNULL(client_order_index,0) != 0
-    AND status != 'canceled'
+    AND (status != 'canceled' OR w.exit_reason IN ('sl', 'closed_away'))
 )
 WHERE w.window_ts >= ?
-  AND w.exit_reason IN ('window_close', 'stop_missing')
+  AND w.exit_reason IN ('window_close', 'sl', 'closed_away', 'stop_missing')
   AND w.side IN ('long','short')
   AND w.lighter_entry_px IS NOT NULL
   AND (o.client_order_index IS NOT NULL OR s.client_order_index IS NOT NULL)
@@ -691,27 +721,39 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 }
 
 type Stats struct {
-	NWindows      int      `json:"n_windows"`
-	NQuoted       int      `json:"n_quoted"`
-	NTrades       int      `json:"n_trades"`
-	NSkip         int      `json:"n_skip"`
-	NPaired       int      `json:"n_paired"`
-	Coverage      float64  `json:"coverage"`
-	WR            float64  `json:"wr"`
-	MeanBps       float64  `json:"mean_bps"`
-	MeanPnLUSD    float64  `json:"mean_pnl_usd"`
-	ShadowMeanBps float64  `json:"shadow_mean_bps"`
-	GapBps        float64  `json:"gap_bps"`
-	MatchCoef     *float64 `json:"match_coef"`
-	P50LagMS      float64  `json:"p50_lag_ms"`
-	P90LagMS      float64  `json:"p90_lag_ms"`
-	P50FillLagMS  float64  `json:"p50_fill_lag_ms"`
-	P90FillLagMS  float64  `json:"p90_fill_lag_ms"`
-	MeanFillLagMS float64  `json:"mean_fill_lag_ms"`
-	NFillLag      int      `json:"n_fill_lag"`
-	NClockSkip    int      `json:"n_clock_skip"`
-	NSL           int      `json:"n_sl"`
-	Forecast      Forecast `json:"forecast"`
+	NWindows       int      `json:"n_windows"`
+	NQuoted        int      `json:"n_quoted"`
+	NTrades        int      `json:"n_trades"`
+	NSkip          int      `json:"n_skip"`
+	NPaired        int      `json:"n_paired"`
+	Coverage       float64  `json:"coverage"`
+	WR             float64  `json:"wr"`
+	MeanBps        float64  `json:"mean_bps"`
+	MeanPnLUSD     float64  `json:"mean_pnl_usd"`
+	ShadowMeanBps  float64  `json:"shadow_mean_bps"`
+	GapBps         float64  `json:"gap_bps"`
+	MatchCoef      *float64 `json:"match_coef"`
+	P50LagMS       float64  `json:"p50_lag_ms"`
+	P90LagMS       float64  `json:"p90_lag_ms"`
+	P50FillLagMS   float64  `json:"p50_fill_lag_ms"`
+	P90FillLagMS   float64  `json:"p90_fill_lag_ms"`
+	MeanFillLagMS  float64  `json:"mean_fill_lag_ms"`
+	NFillLag       int      `json:"n_fill_lag"`
+	NClockSkip     int      `json:"n_clock_skip"`
+	NSL            int      `json:"n_sl"`
+	SLMeanBps      float64  `json:"sl_mean_bps"`
+	SLP50Bps       float64  `json:"sl_p50_bps"`
+	SLP90Bps       float64  `json:"sl_p90_bps"`
+	SLMaxBps       float64  `json:"sl_max_bps"`
+	SLCostUSD      float64  `json:"sl_cost_usd"`
+	SLWatchdogN    int      `json:"sl_watchdog_n"`
+	SLWatchdogBps  float64  `json:"sl_watchdog_mean_bps"`
+	SLExchangeN    int      `json:"sl_exchange_n"`
+	SLExchangeBps  float64  `json:"sl_exchange_mean_bps"`
+	SLSeenN        int      `json:"sl_seen_n"`
+	SLSeenBps      float64  `json:"sl_seen_mean_bps"`
+	SLAfterSeenBps float64  `json:"sl_after_seen_mean_bps"`
+	Forecast       Forecast `json:"forecast"`
 }
 
 func (s *Store) ComputeStats(ctx context.Context) (Stats, error) {
@@ -798,6 +840,9 @@ SELECT equity_after FROM windows WHERE equity_after IS NOT NULL ORDER BY window_
 	}
 	st.Forecast = BuildForecast(equity, st.NTrades, st.NWindows, wins, st.MeanBps, st.MeanPnLUSD, fromTS, toTS)
 	st.Forecast.WR = st.WR
+	if err := s.computeSLStats(ctx, &st); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 

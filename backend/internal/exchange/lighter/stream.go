@@ -50,6 +50,7 @@ type Stream struct {
 	connected bool
 	price     float64
 	priceAt   time.Time
+	priceWake chan struct{}
 	fills     map[int64]*fillAcc
 	wait      map[string]chan streamSend
 }
@@ -77,8 +78,9 @@ func NewStream(url string, accountIndex int64, marketID uint16, auth func() (str
 	}
 	return &Stream{
 		URL: url, AccountIndex: accountIndex, MarketID: marketID, Auth: auth, Log: log,
-		fills: map[int64]*fillAcc{},
-		wait:  map[string]chan streamSend{},
+		priceWake: make(chan struct{}, 1),
+		fills:     map[int64]*fillAcc{},
+		wait:      map[string]chan streamSend{},
 	}
 }
 
@@ -102,6 +104,23 @@ func (s *Stream) FreshPrice(maxAge time.Duration) (float64, bool) {
 		return 0, false
 	}
 	return s.price, true
+}
+
+// FreshLastPrice is FreshPrice with the stream's normal freshness bound. It is
+// used by the stop watchdog so it never reaches for REST while a fresh stream
+// quote is available.
+func (s *Stream) FreshLastPrice() (float64, bool) {
+	return s.FreshPrice(streamPriceMaxAge)
+}
+
+// PriceUpdates wakes a waiter when a market-stats frame changed the price.
+// The single buffered slot coalesces bursts: the waiter must re-read
+// FreshPrice and is never asked to process every tick.
+func (s *Stream) PriceUpdates() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.priceWake
 }
 
 // Fill returns the current size for a client order index, including a partial.
@@ -503,6 +522,10 @@ func (s *Stream) setPrice(last, mark string) {
 	s.price = px
 	s.priceAt = time.Now()
 	s.mu.Unlock()
+	select {
+	case s.priceWake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Stream) ingestOrders(raw json.RawMessage) {

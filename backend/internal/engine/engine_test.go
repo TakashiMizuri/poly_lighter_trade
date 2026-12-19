@@ -140,6 +140,7 @@ func TestDecideLateSkip(t *testing.T) {
 
 	cfg := testConfig()
 	e := New(cfg, st, nil, nil, nil, nil, nil, nil, nil)
+	e.pxProbe = func(context.Context) (float64, error) { return 60_000, nil }
 	ts := time.Now().UTC().Unix()
 	ts = ts - (ts % 300) - 300 // previous window, far past EntryMaxLag
 

@@ -306,6 +306,7 @@ func (e *Engine) decide(ctx context.Context, ts int64) error {
 		w.SkipReason = "entry_unfilled_after_send"
 		w.Side = strategy.SideSkip
 		w.ExitReason = "skip"
+		w.State = "skip"
 		w.FillLagMS = sql.NullFloat64{}
 		e.stampClock(&w)
 		// Halt only while the order might still be live or might have filled.

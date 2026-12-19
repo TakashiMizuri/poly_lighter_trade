@@ -3,7 +3,7 @@
 Краткая навигация для ИИ и людей. Детали стратегии — в `docs/`, деплой — в `INSTRUCTIONS.md`.  
 **Обновляй эту карту**, когда меняется структура, ответственность пакетов или критичные потоки.
 
-Последняя актуализация: 2026-12-09 (снимок прода с VPS скрипт кладёт в `diagnostics/<диапазон окон>/`, прошлый снимок не затирает; пропущенный IOC без филла не ставит HALT, если ордер точно не на бирже; зависший выход оценивается по filled quote ордера, когда лента его уже не держит).
+Последняя актуализация: 2026-12-19 (SL watcher — event-driven по стриму; плановый выход приоритетнее account/price-probe, `exit_late` снова работает; аварийный reduce привязывается к исходному `exit_pending` и книгируется через refine/repair; last/mark больше не считается fill; в `windows` есть `sl_path`/`stop_observed_px`, `/api/stats` считает SL-метрики; снимок прода с VPS скрипт кладёт в `diagnostics/<диапазон окон>/`, прошлый снимок не затирает).
 
 ---
 
@@ -73,16 +73,19 @@ main.go
        → MarketIOC entry (deadline EntryMaxLag); no account GET before the order. DNS/dial before the write is a venue skip. A short REST dial uses the last good IP
        → if submit ack lost (timeout/reset): reconcile, do not assume reject
        → confirm fill + stop-loss; lost stop ack reconciles on its own budget and stays unknown until REST says the order is absent
-       → hold → exit starts 1500ms before the boundary / detect remote close / flatten
-       → settle: one reduce; on the boundary, no pre-close tape and cancel+IOC deadline leaves T+2 for decide; the exit order row is written on its own short context; exit px/PnL only from the tape (refine async)
+       → hold → stream-price watcher будит ценовой SL раньше 1s poll → resolveStopWatchdogAt (после account-flat проверки) / detectExit / flatten
+       → exitAt reached → settle planned window_close BEFORE any account/price probe (250ms guard before it); only an already-observed stream stop hit is handled first. A passive AccountUrgent probe is capped 500ms so it cannot hide a price stop
+       → settle: one reduce; on the boundary, no pre-close tape and cancel+IOC deadline leaves T+2 for decide; exit px/PnL only from actual tape/order fills — last/mark is never booked as a fill. Missing fill remains exit_pending; `exit_late`/streak is set when scheduled flat is not confirmed by the boundary (timeout alone is not late)
        → decide refreshes a stale equity/price snapshot once inside the entry budget; the dashboard lag is the local sendTx ack, and a sub-second exchange created_at is stored beside it
        → Lighter stream (wss …/stream) sends jsonapi/sendtx and pushes fills + last; REST is the fallback when the socket is down. A write error after the attempt is ambiguous and is not retried with a new nonce. A stream fill is final when the order is terminal or size has reached the request; trades are deduped by trade id. Ping every 60s, reconnect on drop
-       → a boundary close does not cancel the stop unless the IOC still fits; if both do not fit, the position stays and the window is not booked closed. An unpriced exit is repaired on a timer from the tape, then from the order's filled quote, using the exit client id or the stop client id when no exit row exists
+       → a boundary close does not cancel the stop unless the IOC still fits; if both do not fit, the position stays and the window is not booked closed. An unpriced exit (window_close, sl, closed_away, stop_missing) is repaired on a timer from the tape, then from the order's filled quote, using the exit client id or the stop client id when no exit row exists
+       → exit_pending remembers the original WindowTS: the next emergency reduce is written to that window (not the new skipped one), its fill goes through refineExitAsync/repair, and the window exits exit_pending. `entry_unfilled_after_send` ends with state=skip
+       → SL telemetry: sl_path (watchdog/exchange), stop_observed_px; store.ComputeStats считает sl_mean/p50/p90/max, split до/после сигнала, watchdog/exchange и sl_cost_usd → dashboard
        → shadow binance (shadow columns only)
   ↔ api.Server (dashboard, kill/resume, status)
 ```
 
-**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); потерянный ack стопа — unknown, не `stop_missing`, и `cancel_all` только после подтверждённого flat; выход на границе не считается fill, пока лента или filled quote ордера не дали цену; один in-flight reduce, пока счёт не flat; flatten/prewarm; `entry_unconfirmed` — HALT, пока чтение ордера не завершилось. Терминальный нулевой филл, либо absent + flat + пустая лента, это skip без HALT; таймаут по-прежнему HALT. Общий VPS clock с Donchian.
+**Жёсткие места риска:** ambiguous `sendTx` (см. `lighter.IsAmbiguousSubmit` → reconcile через `confirmLiveFill`); потерянный ack стопа — unknown, не `stop_missing`, и `cancel_all` только после подтверждённого flat; выход на границе не считается fill, пока лента или filled quote ордера не дали цену; last/mark — не fill и никогда не пишется в PnL; один in-flight reduce, пока счёт не flat; flatten/prewarm сохраняет исходный `WindowTS`; `entry_unconfirmed` — HALT, пока чтение ордера не завершилось. Терминальный нулевой филл, либо absent + flat + пустая лента, это skip без HALT; таймаут по-прежнему HALT. Общий VPS clock с Donchian.
 
 ---
 

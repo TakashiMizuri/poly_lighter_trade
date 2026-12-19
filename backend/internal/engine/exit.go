@@ -45,6 +45,7 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 	e.setState(StateFlattening)
 	late := false
 	deadline := time.Unix(pos.WindowTS, 0).UTC().Add(time.Duration(clock.WindowSec) * time.Second)
+	startedOverdue := !e.now().Before(deadline)
 	// Within 2s of (or past) the window boundary: prefer speed over extra account polls.
 	nextSoon := !e.now().Before(deadline.Add(-2 * time.Second))
 
@@ -67,6 +68,9 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 	}
 
 	plan := planSettleClose(reason, flat, fromTape)
+	if startedOverdue && plan.MarketClose {
+		late = true
+	}
 	fillWait := 800 * time.Millisecond
 	if nextSoon {
 		fillWait = 0
@@ -119,6 +123,11 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 			}
 		}
 	}
+	if plan.MarketClose && nextSoon && !late && !e.now().Before(deadline) {
+		// The reduce attempt itself finished after the boundary: the window was
+		// not confirmed flat in time even if the IOC eventually fills.
+		late = true
+	}
 
 	if !nextSoon {
 		if plan.Mode != settleCloseRemoteFlat {
@@ -148,9 +157,24 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 		switch {
 		case final.Known && !final.Flat:
 			late = true
-			e.alert(ctx, "error", "exit_late", "не удалось закрыть к границе")
 		case !final.Known:
 			// DNS/timeout after a close attempt is not proof we missed the deadline.
+			e.Log.Warn("exit flatness unconfirmed after settle")
+			e.alert(ctx, "warn", "exit_flat_unknown", "позиция после выхода не подтверждена (сеть); late_streak не трогаем")
+		}
+	} else if !late && plan.MarketClose {
+		// Scheduled close normally starts 1.5s before the boundary. Do not let
+		// the flatness probe stretch past the close budget; poll now, and only
+		// if still open before the boundary wait for the boundary and re-check.
+		final := e.pollAccountFlat(workCtx, 200*time.Millisecond)
+		if final.Known && !final.Flat && e.now().Before(deadline) {
+			_ = clock.SleepUntil(workCtx, deadline, e.now)
+			final = e.pollAccountFlat(workCtx, 200*time.Millisecond)
+		}
+		switch {
+		case final.Known && !final.Flat:
+			late = true
+		case !final.Known:
 			e.Log.Warn("exit flatness unconfirmed after settle")
 			e.alert(ctx, "warn", "exit_flat_unknown", "позиция после выхода не подтверждена (сеть); late_streak не трогаем")
 		}
@@ -162,12 +186,6 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 	// Never book the IOC ref / entry as a "fill" — resolve by exit client_idx first.
 	// On the window boundary this must not block: next decide has only T+2s.
 	px, fee = e.ensureExitPx(ctx, pos, px, fee, nextSoon)
-	if px <= 0 && !nextSoon {
-		if mark, err := e.btcPx(ctx); err == nil && mark > 0 {
-			e.Log.Warn("exit px unconfirmed; booking mark", "mark", mark, "entry", pos.EntryPx)
-			px = mark
-		}
-	}
 	// A missing tape fill is not the entry. Leave price and PnL empty until refineExitAsync.
 	exitConfirmed := px > 0
 	eq := pos.EquityBefore
@@ -218,8 +236,20 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 		w.RetBps = sql.NullFloat64{}
 		w.State = "exit_pending"
 	}
+	if exitConfirmed {
+		e.clearUnsettledWindow(pos.WindowTS)
+	} else {
+		e.noteUnsettledWindow(pos.WindowTS)
+	}
 	if reason == "stop" {
 		w.ExitReason = "sl"
+		w.SLPath = pos.StopPath
+		if !e.Cfg.DryRun && w.SLPath == "" {
+			w.SLPath = store.SLPathExchange
+		}
+		if pos.StopObservedPx > 0 {
+			w.StopObservedPx = sql.NullFloat64{Float64: pos.StopObservedPx, Valid: true}
+		}
 		if pos.StopPx > 0 && px > 0 {
 			w.StopPx = sql.NullFloat64{Float64: pos.StopPx, Valid: true}
 			w.SLSlipBps = sql.NullFloat64{Float64: strategy.SLSlipBps(pos.EntryPx, px, pos.Side, e.Cfg.StopPricePct), Valid: true}
@@ -238,6 +268,7 @@ func (e *Engine) finalizePosition(ctx context.Context, pos *livePos, reason stri
 	}
 	e.stampClock(&w)
 	if late {
+		e.alert(ctx, "error", "exit_late", "не удалось закрыть к границе")
 		w.SkipReason = joinReason(w.SkipReason, "exit_late")
 		e.bumpLateStreak(ctx, true)
 		if e.global.LateStreak >= e.Cfg.HaltExitLateStreak {
@@ -579,6 +610,7 @@ func (e *Engine) bookExitFill(ctx context.Context, row store.UnconfirmedExit, px
 		if math.Abs(w.LighterExitPx.Float64-px) < 1e-6 && row.ClientIdx != 0 {
 			_ = e.Store.UpdateOrderFill(ctx, row.ClientIdx, "filled", px)
 		}
+		e.clearUnsettledWindow(row.WindowTS)
 		return nil
 	}
 	fees := row.Fees + fee
@@ -601,6 +633,12 @@ func (e *Engine) bookExitFill(ctx context.Context, row store.UnconfirmedExit, px
 	}
 	if err := e.Store.UpdateWindowExit(ctx, row.WindowTS, e.unix(), px, pnl, ret*1e4, fees, "closed", reason); err != nil {
 		return err
+	}
+	e.clearUnsettledWindow(row.WindowTS)
+	if reason == "sl" && e.Cfg != nil && entry > 0 {
+		if err := e.Store.UpdateWindowSLSlip(ctx, row.WindowTS, strategy.SLSlipBps(entry, px, row.Side, e.Cfg.StopPricePct)); err != nil {
+			e.Log.Warn("book sl slip", "err", err, "window_ts", row.WindowTS)
+		}
 	}
 	if row.ClientIdx != 0 {
 		if err := e.Store.UpdateOrderFill(ctx, row.ClientIdx, "filled", px); err != nil {
@@ -704,6 +742,88 @@ func (e *Engine) pendingWindow() int64 {
 	return e.pending.WindowTS
 }
 
+func (e *Engine) noteUnsettledWindow(ts int64) {
+	if ts == 0 {
+		return
+	}
+	e.mu.Lock()
+	e.unsettledWindow = ts
+	e.mu.Unlock()
+}
+
+func (e *Engine) clearUnsettledWindow(ts int64) {
+	e.mu.Lock()
+	if e.unsettledWindow == ts {
+		e.unsettledWindow = 0
+	}
+	e.mu.Unlock()
+}
+
+// flattenOrigin returns the original window for an emergency reduce. A close
+// in flight wins because its client id identifies the real fill; then the live
+// position; only then the persisted-unsettled window. The current clock window
+// is the last resort for an unexplained external position.
+func (e *Engine) flattenOrigin() int64 {
+	var origin int64
+	if p := e.pendingWindow(); p != 0 {
+		origin = p
+	}
+	e.mu.Lock()
+	unsettled := e.unsettledWindow
+	if origin == 0 && e.pos != nil {
+		origin = e.pos.WindowTS
+	}
+	e.mu.Unlock()
+	if origin == 0 {
+		origin = unsettled
+	}
+	if origin == 0 {
+		origin = clock.WindowOf(e.now())
+	}
+	return origin
+}
+
+// restoreUnsettledWindow recovers the original window after a restart. The
+// repair loop owns the historical recovery; this only restores attribution for
+// an emergency flatten that has to run during bootstrap.
+func (e *Engine) restoreUnsettledWindow(ctx context.Context) {
+	if e.Store == nil {
+		return
+	}
+	rows, err := e.Store.ListUnconfirmedExits(ctx, 0)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.unsettledWindow == 0 {
+		e.unsettledWindow = rows[len(rows)-1].WindowTS
+	}
+	e.mu.Unlock()
+}
+
+// refineFlattenFill books the fill of an emergency reduce against the original
+// unsettled window. Normal emergency flattens of a live position finalize via
+// finalizePosition instead and are deliberately excluded here.
+func (e *Engine) refineFlattenFill(live *livePos) {
+	if e.HTTP == nil || e.Store == nil {
+		return
+	}
+	e.mu.Lock()
+	unsettled := e.unsettledWindow
+	p := e.pending
+	e.mu.Unlock()
+	if unsettled == 0 {
+		return
+	}
+	if live != nil && live.WindowTS == unsettled && live.ExitClientIdx != 0 {
+		e.refineExitAsync(live, live.ExitClientIdx, live.ExitHash)
+		return
+	}
+	if p != nil && p.WindowTS == unsettled && p.ClientIdx != 0 {
+		e.refineExitAsync(&livePos{WindowTS: p.WindowTS, Side: p.Side}, p.ClientIdx, p.TxHash)
+	}
+}
+
 func (e *Engine) flagFlatten() {
 	e.mu.Lock()
 	e.needsFlatten = true
@@ -798,6 +918,7 @@ func (e *Engine) ensureFlat(ctx context.Context, why string) error {
 		if e.closeInFlight() {
 			flat, _, err := e.isFlat(ctx)
 			if err == nil && flat {
+				e.refineFlattenFill(nil)
 				e.clearPendingClose()
 				return nil
 			}
@@ -832,10 +953,7 @@ func (e *Engine) ensureFlat(ctx context.Context, why string) error {
 		return nil
 	}
 	e.Log.Warn("flatten", "why", why, "qty", pos.Size, "sign", pos.Sign)
-	origin := e.pendingWindow()
-	if origin == 0 {
-		origin = clock.WindowOf(e.now())
-	}
+	origin := e.flattenOrigin()
 	live := &livePos{WindowTS: origin, Qty: pos.Size, Side: strategy.SideLong}
 	if pos.Sign < 0 {
 		live.Side = strategy.SideShort
@@ -856,6 +974,7 @@ func (e *Engine) ensureFlat(ctx context.Context, why string) error {
 			continue
 		}
 		if flat {
+			e.refineFlattenFill(live)
 			e.clearPendingClose()
 			if e.Signer != nil {
 				if err := e.Signer.CancelAll(ctx); err != nil {
@@ -954,7 +1073,12 @@ func (e *Engine) detectExit(ctx context.Context, pos *livePos) (reason string, p
 	if !pos.ArmedAt.IsZero() && time.Since(pos.ArmedAt) < 2*time.Second {
 		return "", 0, 0, false
 	}
-	fr := e.pollAccountFlat(ctx, 0)
+	// This is a periodic observation, not the only stop path. Keep a slow
+	// account request from hiding a stream-recorded stop breach for its full
+	// multi-second HTTP timeout; the next tick retries.
+	pctx, cancelPoll := context.WithTimeout(ctx, 500*time.Millisecond)
+	fr := e.pollAccountFlat(pctx, 0)
+	cancelPoll()
 	if !fr.Known {
 		return "", 0, 0, false
 	}
@@ -974,7 +1098,9 @@ func (e *Engine) detectExit(ctx context.Context, pos *livePos) (reason string, p
 			return "", 0, 0, false
 		}
 	}
-	// Trades REST often lags DNS/account. Do not book last/mark as the exit.
+	// Trades REST often lags DNS/account. A last/mark quote is useful to
+	// classify the exit, but is never a fill price: without a matching tape
+	// print px stays zero and the window is left exit_pending for repair.
 	wait := 2500 * time.Millisecond
 	exitAt := time.Unix(pos.WindowTS, 0).UTC().Add(time.Duration(clock.WindowSec)*time.Second - e.Cfg.ExitEarly)
 	if remain := exitAt.Sub(e.now()); remain > 0 && remain < wait {
@@ -985,10 +1111,10 @@ func (e *Engine) detectExit(ctx context.Context, pos *livePos) (reason string, p
 	cancel()
 	if q > 0 {
 		px, fee = p, f
-	} else {
-		px, _ = e.btcPx(ctx)
 	}
-	if sl || (pos.StopPx > 0 && strategy.StopLikeFill(px, pos.Side, pos.StopPx)) {
+	mark, _ := e.btcPx(ctx)
+	if sl || (q <= 0 && mark > 0 && pos.StopPx > 0 && strategy.StopLikeFill(mark, pos.Side, pos.StopPx)) {
+		pos.StopPath = store.SLPathExchange
 		return "stop", px, fee, true
 	}
 	return "closed_away", px, fee, true
@@ -1007,13 +1133,28 @@ func (e *Engine) resolveStopWatchdog(ctx context.Context, pos *livePos) (reason 
 	if err != nil || !strategy.StopHit(last, pos.Side, pos.StopPx) {
 		return "", 0, 0, false
 	}
+	return e.resolveStopWatchdogAt(ctx, pos, last)
+}
+
+// resolveStopWatchdogAt runs the stop path from an already observed breach
+// price. The fast stream watcher may have seen it while the main loop was busy;
+// using the saved price (rather than re-reading a possibly recovered quote)
+// keeps the protective action deterministic.
+func (e *Engine) resolveStopWatchdogAt(ctx context.Context, pos *livePos, last float64) (reason string, px, fee float64, ok bool) {
+	if pos == nil || pos.StopPx <= 0 || last <= 0 {
+		return "", 0, 0, false
+	}
+	if !pos.ArmedAt.IsZero() && time.Since(pos.ArmedAt) < 2*time.Second {
+		return "", 0, 0, false
+	}
 	e.Log.Warn("local stop watchdog hit", "px", last, "stop", pos.StopPx, "side", pos.Side)
+	pos.StopPath = store.SLPathWatchdog
+	pos.StopObservedPx = last
 
 	// Let a live native SL report flat before we send our own market close.
 	fr := e.pollAccountFlat(ctx, 350*time.Millisecond)
 	switch {
 	case fr.Known && fr.Flat:
-		px, fee = last, 0
 		if e.HTTP != nil {
 			wait := 800 * time.Millisecond
 			exitAt := time.Unix(pos.WindowTS, 0).UTC().Add(time.Duration(clock.WindowSec)*time.Second - e.Cfg.ExitEarly)
@@ -1034,12 +1175,12 @@ func (e *Engine) resolveStopWatchdog(ctx context.Context, pos *livePos) (reason 
 		return "stop", px, fee, true
 	case fr.Known && !fr.Flat:
 		// True residual — settleWindow will CancelAll + market close.
-		return "stop", last, 0, true
+		return "stop", 0, 0, true
 	default:
 		// Unknown: still settle, but settleWindow keeps the exchange SL alive
 		// (market close without CancelAll). Near-boundary ticks must not stall.
 		e.Log.Warn("stop watchdog: account flatness unknown; market close without cancel")
-		return "stop", last, 0, true
+		return "stop", 0, 0, true
 	}
 }
 

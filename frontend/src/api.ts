@@ -111,6 +111,18 @@ export type Stats = {
   n_fill_lag: number;
   n_clock_skip: number;
   n_sl: number;
+  sl_mean_bps: number;
+  sl_p50_bps: number;
+  sl_p90_bps: number;
+  sl_max_bps: number;
+  sl_cost_usd: number;
+  sl_watchdog_n: number;
+  sl_watchdog_mean_bps: number;
+  sl_exchange_n: number;
+  sl_exchange_mean_bps: number;
+  sl_seen_n: number;
+  sl_seen_mean_bps: number;
+  sl_after_seen_mean_bps: number;
   forecast: Forecast;
 };
 
@@ -146,6 +158,8 @@ export type WindowRow = {
   stop_px: NullF;
   exit_reason: string;
   sl_slip_bps: NullF;
+  sl_path: string;
+  stop_observed_px: NullF;
   clock_offset_ms: NullF;
   clock_rtt_ms: NullF;
   timings?: WindowTimings | null;

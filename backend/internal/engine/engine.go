@@ -46,6 +46,10 @@ type livePos struct {
 	ExitHash      string
 	// CloseMark is the last/mark used as the reduce IOC reference. It is not a fill.
 	CloseMark float64
+	// StopPath records which detector initiated a stop exit. StopObservedPx is
+	// the local last-trade price that crossed the stop; it is not a fill.
+	StopPath       string
+	StopObservedPx float64
 }
 
 // pendingClose is the one reduce already sent for a position. A second market
@@ -72,6 +76,7 @@ type Engine struct {
 
 	mu           sync.Mutex
 	clockSyncMu  sync.Mutex
+	stopHitMu    sync.Mutex
 	state        string
 	offset       time.Duration
 	offsetOK     bool
@@ -95,14 +100,22 @@ type Engine struct {
 	readyOK      bool
 	needsFlatten bool
 	flattenTry   time.Time
-	tr           *winTrace
-	lastTimings  *store.Timings
+	stopHit      *stopHit
+	stopHitWake  chan struct{}
+	// unsettledWindow is the most recent live window booked as exit_pending.
+	// An emergency flatten may run after e.pos is gone; its order must be
+	// attributed to this window, not to the newly opened (usually skipped) one.
+	unsettledWindow int64
+	tr              *winTrace
+	lastTimings     *store.Timings
 
 	// Test seams (nil in production).
 	flatProbe        func(context.Context) (bool, lighter.Position, error)
 	pxProbe          func(context.Context) (float64, error)
 	marketCloseProbe func(*livePos) (px, fee float64, err error)
 	skipWaitNext     bool
+	// priceWake is a test seam for the stream's coalesced price notification.
+	priceWake <-chan struct{}
 }
 
 func New(cfg *config.Config, st *store.Store, httpClient *lighter.HTTPClient, signer *lighter.Signer, markets map[string]lighter.MarketMeta, pm *polymarket.Client, bn *binance.Client, n notify.Notifier, log *slog.Logger) *Engine {
@@ -115,6 +128,7 @@ func New(cfg *config.Config, st *store.Store, httpClient *lighter.HTTPClient, si
 	return &Engine{
 		Cfg: cfg, Store: st, HTTP: httpClient, Signer: signer, Markets: markets,
 		PM: pm, BN: bn, Notify: n, Log: log, state: StateIdle, started: time.Now(),
+		stopHitWake: make(chan struct{}, 1),
 	}
 }
 

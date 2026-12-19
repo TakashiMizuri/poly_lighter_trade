@@ -399,6 +399,11 @@ export default function Dashboard({ onLogout }: { onLogout: () => void }) {
             <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3">
               <Metric label="Equity" value={`$${fmt(status.equity)}`} sub={`пик $${fmt(status.peak_equity)}`} />
               <Metric label="WR" value={`${fmt((stats?.wr ?? 0) * 100, 1)}%`} sub={`mean ${fmt(stats?.mean_bps, 1)} bps · SL ${stats?.n_sl ?? 0}`} />
+              <Metric
+                label="SL slip"
+                value={stats?.n_sl ? `${fmt(stats.sl_mean_bps, 2)} bps` : "—"}
+                sub={stats?.n_sl ? `p50 ${fmt(stats.sl_p50_bps, 2)} · p90 ${fmt(stats.sl_p90_bps, 2)} · max ${fmt(stats.sl_max_bps, 2)}` : "нет закрытых SL"}
+              />
               <Metric label="Сделки" value={`${stats?.n_trades ?? 0}`} sub={`skip ${stats?.n_skip ?? 0} · окон ${stats?.n_windows ?? 0}`} />
               <Metric label="Тень" value={`${fmt(stats?.shadow_mean_bps, 1)} bps`} sub={`зазор ${fmt(stats?.gap_bps, 1)}`} />
               <Metric
@@ -462,6 +467,7 @@ export default function Dashboard({ onLogout }: { onLogout: () => void }) {
               <Metric label="С лагом" value={String(stats?.n_fill_lag ?? 0)} />
               <Metric label="WR" value={`${fmt((stats?.wr ?? 0) * 100, 1)}%`} sub={`mean ${fmt(stats?.mean_bps, 1)} bps`} />
             </div>
+            <SLExecutionStats stats={stats} />
             <WindowTable rows={trades} tradesOnly threshold={th} />
           </TabsContent>
 
@@ -561,6 +567,55 @@ function Metric({ label, value, sub }: { label: string; value: string; sub?: str
   );
 }
 
+function slPathLabel(path: string | undefined) {
+  if (path === "watchdog") return "watchdog";
+  if (path === "exchange") return "exchange";
+  return "—";
+}
+
+function SLExecutionStats({ stats }: { stats?: Stats | null }) {
+  if (!stats || !stats.n_sl) return null;
+  return (
+    <section className="rounded-md border p-3">
+      <div className="mb-2 text-[11px] text-muted-foreground">
+        SL-исполнение · slip &gt; 0 = хуже стопа · n={stats.n_sl}
+      </div>
+      <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+        <Metric
+          label="Среднее проскальзывание"
+          value={`${fmt(stats.sl_mean_bps, 2)} bps`}
+          sub={`медиана ${fmt(stats.sl_p50_bps, 2)} · p90 ${fmt(stats.sl_p90_bps, 2)} · max ${fmt(stats.sl_max_bps, 2)}`}
+        />
+        <Metric
+          label="Цена проскальзывания"
+          value={`$${fmt(stats.sl_cost_usd, 3)}`}
+          sub="net к идеальному стопу −12.5 bps"
+        />
+        <Metric
+          label="До сигнала watchdog"
+          value={stats.sl_seen_n ? `${fmt(stats.sl_seen_mean_bps, 2)} bps` : "—"}
+          sub={`цена уже за стопом · n=${stats.sl_seen_n}`}
+        />
+        <Metric
+          label="После сигнала watchdog"
+          value={stats.sl_seen_n ? `${fmt(stats.sl_after_seen_mean_bps, 2)} bps` : "—"}
+          sub="fill против увиденной цены; < 0 лучше"
+        />
+        <Metric
+          label="Путь: watchdog"
+          value={stats.sl_watchdog_n ? `${fmt(stats.sl_watchdog_mean_bps, 2)} bps` : "—"}
+          sub={`n=${stats.sl_watchdog_n} · среднее проскальзывание`}
+        />
+        <Metric
+          label="Путь: exchange"
+          value={stats.sl_exchange_n ? `${fmt(stats.sl_exchange_mean_bps, 2)} bps` : "—"}
+          sub={`n=${stats.sl_exchange_n} · среднее проскальзывание`}
+        />
+      </div>
+    </section>
+  );
+}
+
 function confidenceLabel(c: string | undefined) {
   if (c === "high") return "высокая";
   if (c === "medium") return "средняя";
@@ -639,6 +694,8 @@ function WindowTable({ rows, tradesOnly, threshold = 0.65 }: { rows: WindowRow[]
                 {tradesOnly ? <MiniMetric label="Return bps" value={fmt(num(w.ret_bps), 1)} /> : null}
                 {tradesOnly ? <MiniMetric label="Тень bps" value={fmt(num(w.shadow_ret_bps), 1)} /> : null}
                 {tradesOnly ? <MiniMetric label="SL slip bps" value={fmt(num(w.sl_slip_bps), 1)} /> : null}
+                {tradesOnly && w.exit_reason === "sl" ? <MiniMetric label="SL путь" value={slPathLabel(w.sl_path)} /> : null}
+                {tradesOnly && num(w.stop_observed_px) != null ? <MiniMetric label="Цена при сигнале" value={fmt(num(w.stop_observed_px), 1)} /> : null}
               </div>
               <div className="min-w-0 border-t pt-2">
                 <div className="mb-1 text-[10px] font-medium text-muted-foreground">Таймлайн от :00</div>
@@ -690,7 +747,12 @@ function WindowTable({ rows, tradesOnly, threshold = 0.65 }: { rows: WindowRow[]
               {tradesOnly ? <TableCell className={pnlClass(num(w.pnl_usd))}>{fmt(num(w.pnl_usd), 2)}</TableCell> : null}
               {tradesOnly ? <TableCell>{fmt(num(w.ret_bps), 1)}</TableCell> : null}
               {tradesOnly ? <TableCell>{fmt(num(w.shadow_ret_bps), 1)}</TableCell> : null}
-              {tradesOnly ? <TableCell>{fmt(num(w.sl_slip_bps), 1)}</TableCell> : null}
+              {tradesOnly ? (
+                <TableCell>
+                  {fmt(num(w.sl_slip_bps), 1)}
+                  {w.exit_reason === "sl" ? <span className="text-muted-foreground"> · {slPathLabel(w.sl_path)}</span> : null}
+                </TableCell>
+              ) : null}
             </TableRow>
           ))}
         </TableBody>
